@@ -1,1 +1,7 @@
 compile_commands.json
+
+# Zig build outputs
+.zig-cache/
+zig-out/
+zig-pkg/
+zig-component-build/
