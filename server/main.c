@@ -24,6 +24,10 @@
 #include <ctype.h>
 #include <fcntl.h>
 #include <signal.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
+#include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/time.h>
@@ -244,6 +248,49 @@ static void init_limits(void)
 #endif
 }
 
+/* Keep the single IPC server on performance cores only when requested.
+ * Never expand the allowed set or assume a particular CPU numbering. */
+static void xan_server_affinity(void)
+{
+#ifdef __linux__
+    const char *enable = getenv( "XAN_SERVER_PCORES" );
+    const char *appid = getenv( "SteamAppId" );
+    cpu_set_t allowed, target;
+    char buf[4096], *p, *end;
+    unsigned long first, last, i;
+    FILE *fp;
+
+    if (!enable || strcmp( enable, "1" ) || !appid || strcmp( appid, "3199170" )) return;
+    if (sched_getaffinity( 0, sizeof(allowed), &allowed )) return;
+    if (access( "/sys/bus/event_source/devices/cpu_atom/cpus", R_OK )) return;
+    if (!(fp = fopen( "/sys/bus/event_source/devices/cpu_core/cpus", "r" ))) return;
+    p = fgets( buf, sizeof(buf), fp );
+    fclose( fp );
+    if (!p || !strchr( buf, '\n' )) return;
+
+    CPU_ZERO( &target );
+    for (;;)
+    {
+        first = last = strtoul( p, &end, 10 );
+        if (end == p || first >= CPU_SETSIZE) return;
+        if (*end == '-')
+        {
+            p = end + 1;
+            last = strtoul( p, &end, 10 );
+            if (end == p || last < first || last >= CPU_SETSIZE) return;
+        }
+        for (i = first; i <= last; ++i)
+            if (CPU_ISSET( i, &allowed )) CPU_SET( i, &target );
+        if (*end == '\n') break;
+        if (*end != ',') return;
+        p = end + 1;
+    }
+    if (CPU_COUNT( &target ) < 4 || CPU_EQUAL( &allowed, &target )) return;
+    if (sched_setaffinity( 0, sizeof(target), &target ))
+        perror( "xan!Wine server affinity" );
+#endif
+}
+
 int main( int argc, char *argv[] )
 {
     setvbuf( stderr, NULL, _IOLBF, 0 );
@@ -273,6 +320,7 @@ int main( int argc, char *argv[] )
     init_directories( load_intl_file() );
     init_threading();
     init_registry();
+    xan_server_affinity();
     main_loop();
     return 0;
 }

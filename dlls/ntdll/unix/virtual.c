@@ -98,6 +98,7 @@
 #include "wine/list.h"
 #include "wine/rbtree.h"
 #include "unix_private.h"
+#include "xan_wine_trace.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(virtual);
@@ -5590,8 +5591,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
  *             NtAllocateVirtualMemory   (NTDLL.@)
  *             ZwAllocateVirtualMemory   (NTDLL.@)
  */
-NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
-                                         SIZE_T *size_ptr, ULONG type, ULONG protect )
+static NTSTATUS nt_alloc_vm_impl( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
+                                  SIZE_T *size_ptr, ULONG type, ULONG protect )
 {
     static const ULONG type_mask = MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN | MEM_WRITE_WATCH | MEM_RESET;
     ULONG_PTR limit;
@@ -5642,6 +5643,26 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
         limit = 0;
 
     return allocate_virtual_memory( ret, size_ptr, type, protect, 0, limit, 0, 0 );
+}
+
+NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
+                                         SIZE_T *size_ptr, ULONG type, ULONG protect )
+{
+    NTSTATUS status;
+    int xan_on = xan_wt_is_enabled();
+    uint32_t xan_depth = 0, xan_arg = 0;
+
+    if (__builtin_expect( xan_on, 0 ))
+    {
+        xan_arg = size_ptr ? xan_wt_cap_u32( *size_ptr ) : 0;
+        xan_wt_enter_slow( NULL, &xan_depth, XAN_WT_CAT_VM_ALLOC, xan_arg );
+    }
+
+    status = nt_alloc_vm_impl( process, ret, zero_bits, size_ptr, type, protect );
+
+    if (__builtin_expect( xan_on, 0 ))
+        xan_wt_exit_slow( XAN_WT_CAT_VM_ALLOC, xan_arg, xan_depth, 0 );
+    return status;
 }
 
 
@@ -5788,7 +5809,7 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
  *             NtFreeVirtualMemory   (NTDLL.@)
  *             ZwFreeVirtualMemory   (NTDLL.@)
  */
-NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr, ULONG type )
+static NTSTATUS nt_free_vm_impl( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr, ULONG type )
 {
     struct file_view *view;
     char *base;
@@ -5877,13 +5898,32 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
     return status;
 }
 
+NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr, ULONG type )
+{
+    NTSTATUS status;
+    int xan_on = xan_wt_is_enabled();
+    uint32_t xan_depth = 0, xan_arg = 0;
+
+    if (__builtin_expect( xan_on, 0 ))
+    {
+        xan_arg = size_ptr ? xan_wt_cap_u32( *size_ptr ) : 0;
+        xan_wt_enter_slow( NULL, &xan_depth, XAN_WT_CAT_VM_FREE, xan_arg );
+    }
+
+    status = nt_free_vm_impl( process, addr_ptr, size_ptr, type );
+
+    if (__builtin_expect( xan_on, 0 ))
+        xan_wt_exit_slow( XAN_WT_CAT_VM_FREE, xan_arg, xan_depth, 0 );
+    return status;
+}
+
 
 /***********************************************************************
  *             NtProtectVirtualMemory   (NTDLL.@)
  *             ZwProtectVirtualMemory   (NTDLL.@)
  */
-NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
-                                        ULONG new_prot, ULONG *old_prot )
+static NTSTATUS nt_protect_vm_impl( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
+                                    ULONG new_prot, ULONG *old_prot )
 {
     struct file_view *view;
     sigset_t sigset;
@@ -5980,6 +6020,26 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         *old_prot = old;
     }
     else *old_prot = PAGE_NOACCESS;
+    return status;
+}
+
+NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
+                                        ULONG new_prot, ULONG *old_prot )
+{
+    NTSTATUS status;
+    int xan_on = xan_wt_is_enabled();
+    uint32_t xan_depth = 0, xan_arg = 0;
+
+    if (__builtin_expect( xan_on, 0 ))
+    {
+        xan_arg = size_ptr ? xan_wt_cap_u32( *size_ptr ) : 0;
+        xan_wt_enter_slow( NULL, &xan_depth, XAN_WT_CAT_VM_PROTECT, xan_arg );
+    }
+
+    status = nt_protect_vm_impl( process, addr_ptr, size_ptr, new_prot, old_prot );
+
+    if (__builtin_expect( xan_on, 0 ))
+        xan_wt_exit_slow( XAN_WT_CAT_VM_PROTECT, xan_arg, xan_depth, 0 );
     return status;
 }
 

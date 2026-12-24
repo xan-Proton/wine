@@ -30,6 +30,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <poll.h>
 #ifdef HAVE_SCHED_H
@@ -420,6 +421,7 @@ static inline void init_thread_structure( struct thread *thread )
     thread->wait            = NULL;
     thread->error           = 0;
     thread->req_data        = NULL;
+    thread->xan_reply       = NULL;
     thread->req_toread      = 0;
     thread->reply_data      = NULL;
     thread->reply_towrite   = 0;
@@ -622,6 +624,11 @@ static void cleanup_thread( struct thread *thread )
 {
     int i;
 
+    if (thread->xan_reply)
+    {
+        munmap( thread->xan_reply, 4096 );
+        thread->xan_reply = NULL;
+    }
     cleanup_thread_completion( thread );
     if (thread->context)
     {

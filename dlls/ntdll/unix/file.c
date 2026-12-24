@@ -122,6 +122,7 @@
 #include "wine/list.h"
 #include "wine/debug.h"
 #include "unix_private.h"
+#include "xan_wine_trace.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(file);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
@@ -6711,9 +6712,9 @@ static NTSTATUS cancel_async_file_read( HANDLE handle, IO_STATUS_BLOCK *io )
 /******************************************************************************
  *              NtReadFile   (NTDLL.@)
  */
-NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
-                            IO_STATUS_BLOCK *io, void *buffer, ULONG length,
-                            LARGE_INTEGER *offset, ULONG *key )
+static NTSTATUS nt_read_file_impl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                                    IO_STATUS_BLOCK *io, void *buffer, ULONG length,
+                                    LARGE_INTEGER *offset, ULONG *key )
 {
     int result, unix_handle, needs_close;
     unsigned int options;
@@ -6915,6 +6916,27 @@ err:
     if (send_completion && async_read)
         add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING );
     return ret_status;
+}
+
+NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                            IO_STATUS_BLOCK *io, void *buffer, ULONG length,
+                            LARGE_INTEGER *offset, ULONG *key )
+{
+    NTSTATUS status;
+    int xan_on = xan_wt_is_enabled();
+    uint32_t xan_depth = 0;
+
+    if (__builtin_expect( xan_on, 0 ))
+        xan_wt_enter_slow( NULL, &xan_depth, XAN_WT_CAT_READ_FILE, length );
+
+    status = nt_read_file_impl( handle, event, apc, apc_user, io, buffer, length, offset, key );
+
+    if (__builtin_expect( xan_on, 0 ))
+    {
+        uint64_t got = (io && (status == STATUS_SUCCESS || status == STATUS_PENDING)) ? (uint64_t)io->Information : 0;
+        xan_wt_exit_slow( XAN_WT_CAT_READ_FILE, length, xan_depth, got );
+    }
+    return status;
 }
 
 

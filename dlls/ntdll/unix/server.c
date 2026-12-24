@@ -28,6 +28,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <linux/futex.h>
 #ifdef HAVE_LWP_H
 #include <lwp.h>
 #endif
@@ -86,6 +88,8 @@
 #include "ddk/wdm.h"
 
 #include "fsync.h"
+#define XAN_WINE_TRACE_IMPL
+#include "xan_wine_trace.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(server);
 WINE_DECLARE_DEBUG_CHANNEL(syscall);
@@ -306,6 +310,121 @@ static inline unsigned int wait_reply( struct __server_request_info *req )
 }
 
 
+
+/* xan!Wine, Linux x86-64. The last word is unused for fixed IOCP posts.
+ * Setup always returns via the pipe, even if the mapping cannot be made. */
+C_ASSERT( sizeof(struct request_max_size) == 64 );
+C_ASSERT( sizeof(struct add_completion_request) <= 60 );
+C_ASSERT( sizeof(struct add_completion_reply) <= 60 );
+#define XAN_SETUP 0x58414e31
+#define XAN_POST  0x58414e32
+enum { XAN_BUSY, XAN_WAITING, XAN_DONE };
+#define XAN_REMOVE 0x58414e33
+C_ASSERT( sizeof(struct remove_completion_request) <= 60 );
+C_ASSERT( sizeof(struct remove_completion_reply) == 40 );
+struct xan_reply
+{
+    unsigned int state, status;
+    struct remove_completion_reply packet;
+};
+
+static __thread struct xan_reply *xan_slot;
+static __thread int xan_posts, xan_can_remove;
+
+void xan_iocp_cleanup(void)
+{
+    if (xan_slot) munmap( xan_slot, 4096 );
+    xan_slot = NULL;
+    xan_can_remove = 0;
+    xan_posts = 0;
+}
+
+static unsigned int xan_completion_call( struct __server_request_info *req )
+{
+    const struct timespec timeout = { 0, 100000000 };
+    struct xan_reply *slot = xan_slot;
+    unsigned int i, expected, ret;
+    const char *opt;
+    int dequeue = req->u.req.request_header.req == REQ_remove_completion;
+
+    if (!slot)
+    {
+        if (xan_posts >= 0 && ++xan_posts == 32)
+        {
+            xan_posts = -1;
+            opt = getenv( "SteamAppId" );
+            if (opt && !strcmp( opt, "3199170" ))
+            {
+                /* Concurrent producers can negotiate on different posts. */
+                if (pthread_mutex_trylock( &fd_cache_mutex ))
+                {
+                    xan_posts = 0;
+                    goto pipe_reply;
+                }
+                req->u.req.max_size.pad[15] = XAN_SETUP;
+                if (!(ret = send_request( req )))
+                {
+                    ret = wait_reply( req );
+                    if (req->u.reply.max_size.pad[15] == XAN_SETUP)
+                    {
+                        obj_handle_t tag;
+                        int fd = wine_server_receive_fd( &tag );
+                        if (fd != -1)
+                        {
+                            if (tag != XAN_SETUP) server_protocol_error( "unexpected IOCP descriptor" );
+                            xan_slot = mmap( NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+                            if (xan_slot == MAP_FAILED) xan_slot = NULL;
+                            else xan_can_remove = req->u.reply.max_size.pad[14] == XAN_REMOVE;
+                            close( fd );
+                        }
+                    }
+                }
+                pthread_mutex_unlock( &fd_cache_mutex );
+                return ret;
+            }
+        }
+    pipe_reply:
+        if ((ret = send_request( req ))) return ret;
+        return wait_reply( req );
+    }
+
+    /* One outstanding call per thread. Never resend a submitted operation. */
+    __atomic_store_n( &slot->state, XAN_BUSY, __ATOMIC_RELEASE );
+    req->u.req.max_size.pad[15] = dequeue ? XAN_REMOVE : XAN_POST;
+    if ((ret = send_request( req ))) return ret;
+    /* Cap active polling. Longer replies sleep until the server wakes us. */
+    for (i = 0; i < 256; i++)
+    {
+        if (__atomic_load_n( &slot->state, __ATOMIC_ACQUIRE ) == XAN_DONE) goto done;
+        __asm__ __volatile__( "pause" );
+    }
+    expected = XAN_BUSY;
+    if (__atomic_compare_exchange_n( &slot->state, &expected, XAN_WAITING, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
+    {
+        while (__atomic_load_n( &slot->state, __ATOMIC_ACQUIRE ) != XAN_DONE)
+        {
+            struct pollfd pfd = { ntdll_get_thread_data()->reply_fd, POLLIN, 0 };
+            if (!syscall( SYS_futex, &slot->state, FUTEX_WAIT, XAN_WAITING, &timeout, NULL, 0 )) continue;
+            if (errno == EINTR || errno == EAGAIN) continue;
+            if (errno != ETIMEDOUT) usleep( 100 );
+            if (poll( &pfd, 1, 0 ) > 0)
+            {
+                if (pfd.revents & POLLIN) return wait_reply( req );
+                abort_thread(0);
+            }
+        }
+    }
+done:
+    if (dequeue)
+    {
+        req->u.reply.remove_completion_reply = slot->packet;
+        return req->u.reply.reply_header.error;
+    }
+    req->u.reply.reply_header.reply_size = 0;
+    return req->u.reply.reply_header.error = slot->status;
+}
+
 /***********************************************************************
  *           server_call_unlocked
  */
@@ -313,13 +432,41 @@ unsigned int server_call_unlocked( void *req_ptr )
 {
     struct __server_request_info * const req = req_ptr;
     unsigned int ret;
+    int xan_on = xan_wt_is_enabled();
+    uint32_t xan_depth = 0, xan_cat = XAN_WT_CAT_SERVER_CALL, xan_req = 0;
+
+    if (__builtin_expect( xan_on, 0 ))
+    {
+        xan_req = (uint32_t)req->u.req.request_header.req;
+        switch (xan_req)
+        {
+        case REQ_add_fd_completion:     xan_cat = XAN_WT_CAT_ADD_FD_COMPLETION; break;
+        case REQ_add_completion:        xan_cat = XAN_WT_CAT_ADD_COMPLETION; break;
+        case REQ_remove_completion:     xan_cat = XAN_WT_CAT_REM_COMP_IMM; break;
+        case REQ_select:                xan_cat = XAN_WT_CAT_SELECT; break;
+        case REQ_get_thread_completion: xan_cat = XAN_WT_CAT_GET_THREAD_COMP; break;
+        default:                        xan_cat = XAN_WT_CAT_SERVER_CALL; break;
+        }
+        xan_wt_enter_slow( NULL, &xan_depth, xan_cat, xan_req );
+    }
 
     FTRACE_BLOCK_START("req %s", req->name)
     TRACE_(client)("%s start\n", req->name); \
-    if (!(ret = send_request( req )))
+    if ((req->u.req.request_header.req == REQ_add_completion ||
+         (req->u.req.request_header.req == REQ_remove_completion && xan_can_remove)) &&
+        !req->u.req.request_header.request_size && !req->u.req.request_header.reply_size)
+        ret = xan_completion_call( req );
+    else if (!(ret = send_request( req )))
         ret = wait_reply( req );
     TRACE_(client)("%s end\n", req->name);
     FTRACE_BLOCK_END()
+
+    if (__builtin_expect( xan_on, 0 ))
+    {
+        if (xan_req == REQ_remove_completion && ret != STATUS_SUCCESS)
+            xan_cat = ret == STATUS_PENDING ? XAN_WT_CAT_REM_COMP_PEND : XAN_WT_CAT_REM_COMP_OTHER;
+        xan_wt_exit_slow( xan_cat, xan_req, xan_depth, 0 );
+    }
     return ret;
 }
 

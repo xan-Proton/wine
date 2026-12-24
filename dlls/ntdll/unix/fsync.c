@@ -54,6 +54,7 @@
 
 #include "unix_private.h"
 #include "fsync.h"
+#include "xan_wine_trace.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(fsync);
 
@@ -743,7 +744,7 @@ static void put_objects( struct fsync *objs, unsigned int count )
         if (objs[i].type) put_object_from_wait( &objs[i] );
 }
 
-NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
+static NTSTATUS fsync_wait_objects_impl( DWORD count, const HANDLE *handles,
     BOOLEAN wait_any, BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
     static const LARGE_INTEGER zero = {0};
@@ -1205,6 +1206,23 @@ userapc:
     if (ret == STATUS_TIMEOUT) ret = STATUS_USER_APC;
     return ret;
 #undef CURRENT_TID
+}
+
+NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
+    BOOLEAN wait_any, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    NTSTATUS ret;
+    int xan_on = xan_wt_is_enabled();
+    uint32_t xan_depth = 0;
+
+    if (__builtin_expect( xan_on, 0 ))
+        xan_wt_enter_slow( NULL, &xan_depth, XAN_WT_CAT_FSYNC_WAIT, count );
+
+    ret = fsync_wait_objects_impl( count, handles, wait_any, alertable, timeout );
+
+    if (__builtin_expect( xan_on, 0 ))
+        xan_wt_exit_slow( XAN_WT_CAT_FSYNC_WAIT, count, xan_depth, 0 );
+    return ret;
 }
 
 NTSTATUS fsync_signal_and_wait( HANDLE signal, HANDLE wait, BOOLEAN alertable,

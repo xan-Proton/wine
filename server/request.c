@@ -44,6 +44,9 @@
 #endif
 #include <unistd.h>
 #include <poll.h>
+#include <linux/futex.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #ifdef __APPLE__
 # include <mach/mach_time.h>
 #endif
@@ -288,6 +291,47 @@ static void send_reply( union generic_reply *reply )
         fatal_protocol_error( current, "reply write: %s\n", strerror( errno ));
 }
 
+
+/* xan!Wine, Linux x86-64. The last word is unused for fixed IOCP posts.
+ * Setup always returns via the pipe, even if the mapping cannot be made. */
+C_ASSERT( sizeof(struct request_max_size) == 64 );
+C_ASSERT( sizeof(struct add_completion_request) <= 60 );
+C_ASSERT( sizeof(struct add_completion_reply) <= 60 );
+#define XAN_SETUP 0x58414e31
+#define XAN_POST  0x58414e32
+enum { XAN_BUSY, XAN_WAITING, XAN_DONE };
+#define XAN_REMOVE 0x58414e33
+C_ASSERT( sizeof(struct remove_completion_request) <= 60 );
+C_ASSERT( sizeof(struct remove_completion_reply) == 40 );
+struct xan_reply
+{
+    unsigned int state, status;
+    struct remove_completion_reply packet;
+};
+
+static int xan_setup_reply( union generic_reply *reply )
+{
+    int fd;
+    void *p;
+
+    if ((fd = syscall( SYS_memfd_create, "xan-iocp", MFD_CLOEXEC | MFD_ALLOW_SEALING )) == -1) return 0;
+    if (!ftruncate( fd, 4096 ) &&
+        !fcntl( fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL ) &&
+        (p = mmap( NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 )) != MAP_FAILED)
+    {
+        current->xan_reply = p;
+        if (send_client_fd( current->process, fd, XAN_SETUP ) == -1)
+        {
+            close( fd );
+            return -1; /* send_client_fd terminated the process */
+        }
+        reply->max_size.pad[14] = XAN_REMOVE;
+        reply->max_size.pad[15] = XAN_SETUP;
+    }
+    close( fd );
+    return 0;
+}
+
 /* call a request handler */
 static void call_req_handler( struct thread *thread )
 {
@@ -313,7 +357,31 @@ static void call_req_handler( struct thread *thread )
             reply.reply_header.error = current->error;
             reply.reply_header.reply_size = current->reply_size;
             if (debug_level) trace_reply( req, &reply );
-            send_reply( &reply );
+            if ((req == REQ_add_completion || req == REQ_remove_completion) && !current->req.request_header.request_size &&
+                !current->req.request_header.reply_size && !current->reply_size)
+            {
+                struct xan_reply *slot = current->xan_reply;
+                int mode = current->req.max_size.pad[15];
+
+                if (slot && ((req == REQ_add_completion && mode == XAN_POST) ||
+                             (req == REQ_remove_completion && mode == XAN_REMOVE)))
+                {
+                    if (req == REQ_remove_completion) slot->packet = reply.remove_completion_reply;
+                    else slot->status = current->error;
+                    if (__atomic_exchange_n( &slot->state, XAN_DONE, __ATOMIC_RELEASE ) == XAN_WAITING)
+                        syscall( SYS_futex, &slot->state, FUTEX_WAKE, 1, NULL, NULL, 0 );
+                }
+                else
+                {
+                    if (req == REQ_add_completion && !slot && mode == XAN_SETUP && xan_setup_reply( &reply ) == -1)
+                    {
+                        current = NULL;
+                        return;
+                    }
+                    send_reply( &reply );
+                }
+            }
+            else send_reply( &reply );
         }
         else
         {
