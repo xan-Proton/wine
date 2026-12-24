@@ -16,11 +16,11 @@ pub fn build(b: *std.Build) void {
         configure(b, module, config.getDirectory());
         module.addIncludePath(b.path("tools/" ++ name));
         if (comptime std.mem.eql(u8, name, "wine")) {
-            module.addCSourceFile(.{ .file = b.path("tools/wine/wine.c"), .flags = &.{"-std=gnu11"} });
+            module.addCSourceFile(.{ .file = b.path("tools/wine/wine.c"), .flags = &.{ "-std=gnu11", "-fwrapv" } });
         } else if (comptime std.mem.eql(u8, name, "makedep")) {
-            module.addCSourceFile(.{ .file = b.path("tools/makedep.c"), .flags = &.{"-std=gnu11"} });
+            module.addCSourceFile(.{ .file = b.path("tools/makedep.c"), .flags = &.{ "-std=gnu11", "-fwrapv" } });
         } else {
-            module.addCSourceFiles(.{ .files = @field(sources, name), .flags = &.{"-std=gnu11"} });
+            module.addCSourceFiles(.{ .files = @field(sources, name), .flags = &.{ "-std=gnu11", "-fwrapv" } });
         }
         if (comptime std.mem.eql(u8, name, "widl") or std.mem.eql(u8, name, "wrc")) {
             module.addIncludePath(b.path("tools/wrc"));
@@ -33,14 +33,14 @@ pub fn build(b: *std.Build) void {
                 const h_file = run.addPrefixedOutputFileArg("--defines=", grammar ++ ".tab.h");
                 run.addFileArg(b.path("tools/" ++ parent ++ "/" ++ grammar ++ ".y"));
                 _ = generated.addCopyFile(h_file, grammar ++ ".tab.h");
-                module.addCSourceFile(.{ .file = c_file, .flags = &.{"-std=gnu11"} });
+                module.addCSourceFile(.{ .file = c_file, .flags = &.{ "-std=gnu11", "-fwrapv" } });
             }
             inline for (.{ "parser", "ppl" }) |lexer| {
                 const parent = if (comptime std.mem.eql(u8, lexer, "ppl")) "wrc" else name;
                 const run = generator(b, "flex", codegen_sdk);
                 const c_file = run.addPrefixedOutputFileArg("-o", lexer ++ ".yy.c");
                 run.addFileArg(b.path("tools/" ++ parent ++ "/" ++ lexer ++ ".l"));
-                module.addCSourceFile(.{ .file = c_file, .flags = &.{"-std=gnu11"} });
+                module.addCSourceFile(.{ .file = c_file, .flags = &.{ "-std=gnu11", "-fwrapv" } });
             }
             module.addIncludePath(generated.getDirectory());
         }
@@ -72,7 +72,7 @@ pub fn build(b: *std.Build) void {
     ntdll_module.addCMacro("_NTSYSTEM_", "1");
     ntdll_module.addCMacro("_ACRTIMP", "");
     ntdll_module.addCMacro("WINBASEAPI", "");
-    ntdll_module.addCSourceFiles(.{ .files = sources.ntdll_unix, .flags = &.{ "-std=gnu11", "-fno-strict-aliasing", "-fno-stack-protector", "-fvisibility=hidden", "-Wno-error=pragma-pack", "-Wno-error=tautological-pointer-compare", "-Wno-error=incompatible-pointer-types-discards-qualifiers" } });
+    ntdll_module.addCSourceFiles(.{ .files = sources.ntdll_unix, .flags = &.{ "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-fno-stack-protector", "-fvisibility=hidden", "-Wno-error=pragma-pack", "-Wno-error=tautological-pointer-compare", "-Wno-error=incompatible-pointer-types-discards-qualifiers" } });
     ntdll_module.addCSourceFile(.{ .file = version_c, .flags = &.{} });
     const ntdll_object = b.addObject(.{ .name = "ntdll-unix", .root_module = ntdll_module });
     const link = b.addSystemCommand(&.{ b.graph.zig_exe, "build-lib", "-dynamic", "-Bsymbolic", "-fsoname=ntdll.so", "-lc" });
@@ -87,7 +87,7 @@ pub fn build(b: *std.Build) void {
 
     const server_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
     configure(b, server_module, config.getDirectory());
-    server_module.addCSourceFiles(.{ .files = sources.server, .flags = &.{"-std=gnu11"} });
+    server_module.addCSourceFiles(.{ .files = sources.server, .flags = &.{ "-std=gnu11", "-fwrapv" } });
     const server = b.addExecutable(.{ .name = "wineserver", .root_module = server_module });
     const server_install = b.addInstallArtifact(server, .{});
     const server_step = b.step("server", "Compile wineserver directly with Zig");
