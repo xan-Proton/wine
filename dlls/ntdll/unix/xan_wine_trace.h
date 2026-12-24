@@ -43,6 +43,7 @@
 #define __XAN_WINE_TRACE_H
 
 #include <stdint.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -165,11 +166,11 @@ static inline uint64_t xan_wt_now_ns(void)
 
 static inline int xan_wt_is_enabled(void)
 {
-    int s = __atomic_load_n( &xan_wt_state, __ATOMIC_RELAXED );
+    int s = atomic_load_explicit( &xan_wt_state, memory_order_relaxed );
     if (__builtin_expect( s == 1, 1 )) return 0;
     if (__builtin_expect( s == 2, 0 )) return 1;
     xan_wt_init_once();
-    return __atomic_load_n( &xan_wt_state, __ATOMIC_RELAXED ) == 2;
+    return atomic_load_explicit( &xan_wt_state, memory_order_relaxed ) == 2;
 }
 
 static inline unsigned int xan_wt_hist_bin( uint64_t ns )
@@ -234,10 +235,10 @@ static void xan_wt_capture_anchor( struct xan_wt_anchor *a )
 void xan_wt_init_once(void)
 {
     int expected = 0;
-    if (__atomic_load_n( &xan_wt_state, __ATOMIC_ACQUIRE ) != 0) return;
-    if (!__atomic_compare_exchange_n( &xan_wt_init_lock, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+    if (atomic_load_explicit( &xan_wt_state, memory_order_acquire ) != 0) return;
+    if (!atomic_compare_exchange_strong_explicit( &xan_wt_init_lock, &expected, 1, memory_order_acq_rel, memory_order_relaxed ))
         return;
-    if (__atomic_load_n( &xan_wt_state, __ATOMIC_RELAXED ) == 0)
+    if (atomic_load_explicit( &xan_wt_state, memory_order_relaxed ) == 0)
     {
         const char *en = getenv( "XAN_WINE_TRACE" );
         if (en && en[0] == '1' && en[1] == '\0')
@@ -255,11 +256,11 @@ void xan_wt_init_once(void)
                 if (us > 0) xan_wt_slow_ns = (uint64_t)us * 1000ULL;
             }
             xan_wt_capture_anchor( &xan_wt_start_anchor );
-            __atomic_store_n( &xan_wt_state, 2, __ATOMIC_RELEASE );
+            atomic_store_explicit( &xan_wt_state, 2, memory_order_release );
         }
         else
         {
-            __atomic_store_n( &xan_wt_state, 1, __ATOMIC_RELEASE );
+            atomic_store_explicit( &xan_wt_state, 1, memory_order_release );
         }
     }
 }
@@ -273,15 +274,14 @@ static struct xan_wt_thread_slot *xan_wt_get_slot(void)
     for (i = 0; i < XAN_WT_MAX_THREADS; i++)
     {
         uint32_t expected = 0;
-        if (__atomic_compare_exchange_n( &xan_wt_threads[i].tid, &expected, xan_wt_tls_tid,
-                                         0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+        if (atomic_compare_exchange_strong_explicit( &xan_wt_threads[i].tid, &expected, xan_wt_tls_tid, memory_order_acq_rel, memory_order_relaxed ))
         {
             xan_wt_tls_slot = i;
             return &xan_wt_threads[i];
         }
     }
     xan_wt_tls_slot = -2;
-    __atomic_fetch_add( &xan_wt_thread_overflow, 1, __ATOMIC_RELAXED );
+    atomic_fetch_add_explicit( &xan_wt_thread_overflow, 1, memory_order_relaxed );
     return NULL;
 }
 
@@ -298,7 +298,7 @@ static void xan_wt_store_event( struct xan_wt_event *ev, uint64_t start_ns, uint
     ev->parent_cat = parent_cat;
     ev->depth = depth;
     ev->flags = flags;
-    __atomic_store_n( &ev->used, 1, __ATOMIC_RELEASE );
+    atomic_store_explicit( &ev->used, 1, memory_order_release );
 }
 
 static int xan_wt_try_replace_if_slower( struct xan_wt_event *ev, uint64_t start_ns, uint64_t dur_ns,
@@ -309,21 +309,21 @@ static int xan_wt_try_replace_if_slower( struct xan_wt_event *ev, uint64_t start
     uint32_t exp = 0;
     uint32_t was_used;
     *replaced_out = 0;
-    if (__atomic_load_n( &ev->used, __ATOMIC_ACQUIRE ) && dur_ns <= ev->dur_ns) return 0;
-    if (!__atomic_compare_exchange_n( &ev->lock, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+    if (atomic_load_explicit( &ev->used, memory_order_acquire ) && dur_ns <= ev->dur_ns) return 0;
+    if (!atomic_compare_exchange_strong_explicit( &ev->lock, &exp, 1, memory_order_acq_rel, memory_order_relaxed ))
     {
-        __atomic_fetch_add( &xan_wt_slot_contention, 1, __ATOMIC_RELAXED );
+        atomic_fetch_add_explicit( &xan_wt_slot_contention, 1, memory_order_relaxed );
         return 0;
     }
-    was_used = __atomic_load_n( &ev->used, __ATOMIC_RELAXED );
+    was_used = atomic_load_explicit( &ev->used, memory_order_relaxed );
     if (!was_used || dur_ns > ev->dur_ns)
     {
         xan_wt_store_event( ev, start_ns, dur_ns, self_ns, tid, arg, cat, parent_cat, depth, flags );
         *replaced_out = was_used ? 1 : 0;
-        __atomic_store_n( &ev->lock, 0, __ATOMIC_RELEASE );
+        atomic_store_explicit( &ev->lock, 0, memory_order_release );
         return 1;
     }
-    __atomic_store_n( &ev->lock, 0, __ATOMIC_RELEASE );
+    atomic_store_explicit( &ev->lock, 0, memory_order_release );
     return 0;
 }
 
@@ -336,17 +336,17 @@ static void xan_wt_record_slow_event( uint64_t start_ns, uint64_t dur_ns, uint64
     int stored = 0, replaced = 0;
     uint32_t stripe;
 
-    __atomic_fetch_add( &xan_wt_events_seen, 1, __ATOMIC_RELAXED );
+    atomic_fetch_add_explicit( &xan_wt_events_seen, 1, memory_order_relaxed );
     rel_ns = (start_ns >= xan_wt_start_anchor.mono_ns) ? (start_ns - xan_wt_start_anchor.mono_ns) : 0;
     b = rel_ns / XAN_WT_BUCKET_NS;
     if (b >= XAN_WT_TIME_BUCKETS) b = XAN_WT_TIME_BUCKETS - 1;
-    __atomic_fetch_add( &xan_wt_bucket_seen[b], 1, __ATOMIC_RELAXED );
+    atomic_fetch_add_explicit( &xan_wt_bucket_seen[b], 1, memory_order_relaxed );
 
     /* 1. Try first-seen slots in this time bucket. */
-    idx = __atomic_load_n( &xan_wt_bucket_first_idx[b], __ATOMIC_RELAXED );
+    idx = atomic_load_explicit( &xan_wt_bucket_first_idx[b], memory_order_relaxed );
     if (idx < XAN_WT_BUCKET_FIRST)
     {
-        idx = __atomic_fetch_add( &xan_wt_bucket_first_idx[b], 1, __ATOMIC_RELAXED );
+        idx = atomic_fetch_add_explicit( &xan_wt_bucket_first_idx[b], 1, memory_order_relaxed );
         if (idx < XAN_WT_BUCKET_FIRST)
         {
             xan_wt_store_event( &xan_wt_bucket_events[b][idx], start_ns, dur_ns, self_ns,
@@ -364,7 +364,7 @@ static void xan_wt_record_slow_event( uint64_t start_ns, uint64_t dur_ns, uint64
         {
             struct xan_wt_event *ev = &xan_wt_bucket_events[b][XAN_WT_BUCKET_FIRST + k];
             uint64_t observed;
-            if (!__atomic_load_n( &ev->used, __ATOMIC_RELAXED ))
+            if (!atomic_load_explicit( &ev->used, memory_order_relaxed ))
             {
                 min_k = k;
                 min_dur = 0;
@@ -384,15 +384,15 @@ static void xan_wt_record_slow_event( uint64_t start_ns, uint64_t dur_ns, uint64
                                               cat, parent_cat, depth, flags, &replaced ))
             {
                 stored = 1;
-                if (replaced) __atomic_fetch_add( &xan_wt_outliers_replaced, 1, __ATOMIC_RELAXED );
+                if (replaced) atomic_fetch_add_explicit( &xan_wt_outliers_replaced, 1, memory_order_relaxed );
             }
         }
     }
 
     if (!stored)
     {
-        __atomic_fetch_add( &xan_wt_bucket_dropped[b], 1, __ATOMIC_RELAXED );
-        __atomic_fetch_add( &xan_wt_events_dropped, 1, __ATOMIC_RELAXED );
+        atomic_fetch_add_explicit( &xan_wt_bucket_dropped[b], 1, memory_order_relaxed );
+        atomic_fetch_add_explicit( &xan_wt_events_dropped, 1, memory_order_relaxed );
     }
 
     /* 3. Always offer to global duration-max outlier stripe (guarantees rare late spikes survive). */
@@ -401,7 +401,7 @@ static void xan_wt_record_slow_event( uint64_t start_ns, uint64_t dur_ns, uint64
                                       start_ns, dur_ns, self_ns, tid, arg,
                                       cat, parent_cat, depth, (uint8_t)(flags | 4), &replaced ))
     {
-        if (replaced) __atomic_fetch_add( &xan_wt_outliers_replaced, 1, __ATOMIC_RELAXED );
+        if (replaced) atomic_fetch_add_explicit( &xan_wt_outliers_replaced, 1, memory_order_relaxed );
     }
 }
 
@@ -419,7 +419,7 @@ void xan_wt_enter_slow( struct xan_wt_frame *saved, uint32_t *depth_out, uint32_
     }
     else
     {
-        __atomic_fetch_add( &xan_wt_depth_overflow, 1, __ATOMIC_RELAXED );
+        atomic_fetch_add_explicit( &xan_wt_depth_overflow, 1, memory_order_relaxed );
     }
     xan_wt_tls_depth = d + 1;
 }
@@ -495,9 +495,9 @@ void xan_wt_dump_at_exit(void)
     char path[640], buf[1024];
     int fd, n, i, c, b, k, h, r, first_t = 1, first_r, first_e;
 
-    if (__atomic_load_n( &xan_wt_state, __ATOMIC_ACQUIRE ) != 2) return;
+    if (atomic_load_explicit( &xan_wt_state, memory_order_acquire ) != 2) return;
     if (!xan_wt_dir[0]) return;
-    if (!__atomic_compare_exchange_n( &xan_wt_dumped, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED )) return;
+    if (!atomic_compare_exchange_strong_explicit( &xan_wt_dumped, &expected, 1, memory_order_acq_rel, memory_order_relaxed )) return;
 
     xan_wt_capture_anchor( &end_anchor );
     n = snprintf( path, sizeof(path), "%s/xan-wine-%lu.json", xan_wt_dir, (unsigned long)getpid() );
@@ -521,12 +521,12 @@ void xan_wt_dump_at_exit(void)
         XAN_WT_TIME_BUCKETS, (unsigned long long)XAN_WT_BUCKET_SEC, XAN_WT_BUCKET_SLOTS, XAN_WT_OUTLIER_SLOTS,
         sizeof(struct xan_wt_thread_slot), sizeof(xan_wt_threads),
         sizeof(xan_wt_bucket_events), sizeof(xan_wt_outliers),
-        __atomic_load_n( &xan_wt_thread_overflow, __ATOMIC_RELAXED ),
-        __atomic_load_n( &xan_wt_depth_overflow, __ATOMIC_RELAXED ),
-        (unsigned long long)__atomic_load_n( &xan_wt_events_seen, __ATOMIC_RELAXED ),
-        (unsigned long long)__atomic_load_n( &xan_wt_events_dropped, __ATOMIC_RELAXED ),
-        (unsigned long long)__atomic_load_n( &xan_wt_outliers_replaced, __ATOMIC_RELAXED ),
-        (unsigned long long)__atomic_load_n( &xan_wt_slot_contention, __ATOMIC_RELAXED ),
+        atomic_load_explicit( &xan_wt_thread_overflow, memory_order_relaxed ),
+        atomic_load_explicit( &xan_wt_depth_overflow, memory_order_relaxed ),
+        (unsigned long long)atomic_load_explicit( &xan_wt_events_seen, memory_order_relaxed ),
+        (unsigned long long)atomic_load_explicit( &xan_wt_events_dropped, memory_order_relaxed ),
+        (unsigned long long)atomic_load_explicit( &xan_wt_outliers_replaced, memory_order_relaxed ),
+        (unsigned long long)atomic_load_explicit( &xan_wt_slot_contention, memory_order_relaxed ),
         (unsigned long long)xan_wt_start_anchor.mono_ns, (unsigned long long)xan_wt_start_anchor.real_ns,
         (long long)xan_wt_start_anchor.qpc, (long long)xan_wt_start_anchor.qpc_freq,
         (unsigned long long)end_anchor.mono_ns, (unsigned long long)end_anchor.real_ns,
@@ -535,8 +535,8 @@ void xan_wt_dump_at_exit(void)
 
     for (b = 0; b < XAN_WT_TIME_BUCKETS; b++)
     {
-        uint64_t bs = __atomic_load_n( &xan_wt_bucket_seen[b], __ATOMIC_RELAXED );
-        uint64_t bd = __atomic_load_n( &xan_wt_bucket_dropped[b], __ATOMIC_RELAXED );
+        uint64_t bs = atomic_load_explicit( &xan_wt_bucket_seen[b], memory_order_relaxed );
+        uint64_t bd = atomic_load_explicit( &xan_wt_bucket_dropped[b], memory_order_relaxed );
         n = snprintf( buf, sizeof(buf), "%s[%llu,%llu]", b ? "," : "",
                       (unsigned long long)bs, (unsigned long long)bd );
         if (n > 0) xan_wt_write_all( fd, buf, (size_t)n );
@@ -546,7 +546,7 @@ void xan_wt_dump_at_exit(void)
     for (i = 0; i < XAN_WT_MAX_THREADS; i++)
     {
         struct xan_wt_thread_slot *s = &xan_wt_threads[i];
-        uint32_t tid = __atomic_load_n( &s->tid, __ATOMIC_ACQUIRE );
+        uint32_t tid = atomic_load_explicit( &s->tid, memory_order_acquire );
         uint64_t sc_all_n = 0, sc_all_incl = 0, sc_all_self = 0;
         if (!tid) continue;
         if (!first_t) xan_wt_write_all( fd, ",", 1 );
@@ -605,7 +605,7 @@ void xan_wt_dump_at_exit(void)
         for (k = 0; k < XAN_WT_BUCKET_SLOTS; k++)
         {
             const struct xan_wt_event *ev = &xan_wt_bucket_events[b][k];
-            if (!__atomic_load_n( &ev->used, __ATOMIC_ACQUIRE )) continue;
+            if (!atomic_load_explicit( &ev->used, memory_order_acquire )) continue;
             n = snprintf( buf, sizeof(buf),
                 "%s{\"b\":%d,\"t\":%llu,\"dur\":%llu,\"self\":%llu,\"tid\":%u,\"cat\":%u,\"pcat\":%u,\"depth\":%u,\"arg\":%u,\"flags\":%u}",
                 first_e ? "" : ",", b,
@@ -620,7 +620,7 @@ void xan_wt_dump_at_exit(void)
     for (i = 0; i < XAN_WT_OUTLIER_SLOTS; i++)
     {
         const struct xan_wt_event *ev = &xan_wt_outliers[i];
-        if (!__atomic_load_n( &ev->used, __ATOMIC_ACQUIRE )) continue;
+        if (!atomic_load_explicit( &ev->used, memory_order_acquire )) continue;
         n = snprintf( buf, sizeof(buf),
             "%s{\"t\":%llu,\"dur\":%llu,\"self\":%llu,\"tid\":%u,\"cat\":%u,\"pcat\":%u,\"depth\":%u,\"arg\":%u,\"flags\":%u}",
             first_e ? "" : ",",

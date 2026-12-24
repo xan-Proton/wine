@@ -5,3 +5,5 @@ compile_commands.json
 zig-out/
 zig-pkg/
 zig-component-build/
+
+/zig-runtime-test/

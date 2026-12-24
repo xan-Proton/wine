@@ -1,14 +1,16 @@
-# Zig build interface
+# Native Zig build
 
-Requires Zig 0.17.1. This stage keeps Wine's Autoconf, Make and code generators. Use the same compiler, dependencies and SDK environment as the existing Wine build.
+Requires Zig 0.17.1 on Linux x86-64 with GNU libc. Zig owns source selection, compilation, parser generation, linking and installation for the targets listed below. Make and Autoconf are not invoked.
 
-```sh
-zig build configure -Dbuild-dir=zig-component-build -Dconfigure-arg=--enable-win64
-zig build -Dbuild-dir=zig-component-build -Djobs=4
-zig build test -Dbuild-dir=zig-component-build
-zig build install -Dbuild-dir=zig-component-build --prefix ./zig-out
-```
+    zig build --release=fast -j4
+    zig build server-check winebuild-check widl-check --release=fast
 
-Configuration is explicit and separate from compilation. Repeat -Dconfigure-arg for additional arguments. Configure runs autoreconf before the generated configure script. The standalone example is not a replacement for Proton's full paired Unix/Windows build configuration. In Proton, use its root Zig entry point to retain the pinned SDK and cross-toolchain flags.
+Flex and Bison remain code generators. If absent from the host, pass -Dcodegen-sdk=<podman-image> to use them from a container. Validation used the pinned SteamRT4 SDK image documented by Proton. This option only runs the generators. Zig compiles their C output.
 
-Validated build graph configuration with zig build -h. Full Wine compilation through this adapter remains unverified. Native Zig compilation of Wine still requires ports of configure checks, makedep, widl, winebuild, resource processing and its generated interfaces.
+Built targets are wine, wineserver, winebuild, widl, wrc, makedep and the Unix ntdll library. The latter preserves Bsymbolic binding and the ntdll.so SONAME and links against the system GNU ABI unwinder. Override its path using -Dunwind-library=/path/to/libgcc_s.so.1. The checked Linux configuration matches the pinned original build. Other operating systems and CPU architectures are unsupported by this build.
+
+The syscall table is generated in Zig from ntdll.spec and compared byte for byte with the pinned reference from Wine's original generator. The xan!Wine profiler now uses C11 atomics with the same memory ordering so Clang can compile it.
+
+**The complete Wine runtime has not yet been migrated.** The Windows PE DLLs, Wayland/audio drivers, resource installation and additional architecture builds remain to be ported. These native artifacts alone are not a complete Wine installation. Existing Makefiles are retained as reference.
+
+Validation includes tool startup, a private runtime using the new loader/server/ntdll, activated completion-port tests, FIFO and large packet values, invalid handles, timed/pending waits, APC and thread teardown. A native DXVK rendering probe passed on Wayland using inherited PE DLLs and drivers from the existing test runtime. No Steam installation was replaced.

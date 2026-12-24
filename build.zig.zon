@@ -1,1 +1,19 @@
-.{ .name = .xan_wine, .fingerprint = 0xc8a39f59235776ae, .version = "0.1.0", .minimum_zig_version = "0.17.1", .paths = .{ "build.zig", "build.zig.zon" } }
+.{
+    .name = .xan_wine,
+    .fingerprint = 0xc8a39f59235776ae,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "build",
+        "include",
+        "tools",
+        "server",
+        "dlls/ntdll",
+        "loader",
+        "COPYING.LIB",
+        "README.xan.md",
+        "BUILD-ZIG.md",
+    },
+}
