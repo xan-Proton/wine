@@ -17,6 +17,8 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <stdlib.h>
+
 #include "cfgmgr32_private.h"
 #include "initguid.h"
 #include "devpkey.h"
@@ -224,9 +226,26 @@ static LSTATUS return_property_string( struct property *prop, const WCHAR *value
     return return_property( prop, DEVPROP_TYPE_STRING, value, (wcslen( value ) + 1) * sizeof(WCHAR) );
 }
 
+static BOOL is_disabled_steam_input_device( const WCHAR *path )
+{
+    static const WCHAR steam_input_id[] = L"VID_28DE&PID_11FF";
+    const char *env = getenv( "PROTON_NO_STEAMINPUT" );
+    const WCHAR *p;
+
+    if (!env || env[0] != '1' || env[1]) return FALSE;
+
+    for (p = path; *p; ++p)
+        if (!wcsnicmp( p, steam_input_id, ARRAY_SIZE(steam_input_id) - 1 ))
+            return TRUE;
+
+    return FALSE;
+}
+
 static LSTATUS enum_objects_size( HKEY hkey, const void *object, const WCHAR *path, UINT path_len, void *context )
 {
     UINT *total = context;
+
+    if (is_disabled_steam_input_device( path )) return ERROR_SUCCESS;
     *total += WideCharToMultiByte( CP_ACP, 0, path, path_len, NULL, 0, 0, 0 );
     return ERROR_SUCCESS;
 }
@@ -241,6 +260,7 @@ static LSTATUS enum_objects_append( HKEY hkey, const void *object, const WCHAR *
 {
     struct enum_objects_append_params *params = context;
 
+    if (is_disabled_steam_input_device( path )) return ERROR_SUCCESS;
     if (path_len > params->len) return ERROR_MORE_DATA;
     memcpy( params->buffer, path, path_len * sizeof(WCHAR) );
     params->buffer += path_len;
@@ -710,7 +730,22 @@ static const struct property_desc device_properties[] =
 static LSTATUS query_device_property( HKEY hkey, const struct device *dev, struct property *prop )
 {
     if (!memcmp( &DEVPKEY_Device_InstanceId, &prop->key, sizeof(prop->key) ))
-        return return_property_string( prop, dev->instance );
+    {
+        WCHAR id[MAX_DEVICE_ID_LEN];
+        UINT len = swprintf( id, ARRAY_SIZE(id), L"%s", dev->enumerator );
+        if (*dev->device) len += swprintf( id + len, ARRAY_SIZE(id) - len, L"\\%s", dev->device );
+        if (*dev->instance) swprintf( id + len, ARRAY_SIZE(id) - len, L"\\%s", dev->instance );
+        return return_property_string( prop, id );
+    }
+    if (!memcmp( &DEVPKEY_NAME, &prop->key, sizeof(prop->key) ))
+    {
+        /* the display name is the friendly name, falling back to the device description */
+        DWORD size = *prop->size;
+        LSTATUS err = query_named_property( hkey, L"FriendlyName", DEVPROP_TYPE_STRING, prop );
+        if (err != ERROR_NOT_FOUND) return err;
+        *prop->size = size;
+        return query_named_property( hkey, L"DeviceDesc", DEVPROP_TYPE_STRING, prop );
+    }
 
     for (UINT i = 0; i < ARRAY_SIZE(device_properties); i++)
     {

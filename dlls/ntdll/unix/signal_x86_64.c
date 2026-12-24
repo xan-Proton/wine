@@ -928,7 +928,10 @@ static inline ucontext_t *init_handler( void *sigcontext )
     {
         struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
         thread_data->syscall_dispatch = 0; /* SYSCALL_DISPATCH_FILTER_ALLOW */
-        if (fs32_sel) arch_prctl( ARCH_SET_FS, thread_data->pthread_teb );
+        /* system threads never run PE code, so %fs still holds the libc TLS base
+         * and pthread_teb is never initialized for them */
+        if (fs32_sel && !((struct ntdll_thread_data *)thread_data)->system_thread)
+            arch_prctl( ARCH_SET_FS, thread_data->pthread_teb );
     }
 #elif defined __APPLE__
     {
@@ -2655,6 +2658,31 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 }
 
 
+/* Check whether a SIGTRAP was sent for an int3 instruction. The kernel sends those with
+ * SI_KERNEL, single-step and hardware breakpoint traps have their own codes. The trap number
+ * in the signal context is normally 3 for them, but not always: in a process that maps a file
+ * with uprobes, like the host libc under an eBPF monitor, the kernel first takes every int3 for
+ * a possible uprobe and then sends the SIGTRAP without setting the trap number, which is left
+ * at that of the thread's previous trap. Only then look at the instruction, and read it under
+ * the virtual lock: another thread may have made the page inaccessible since the int3 ran. */
+static BOOL is_int3_trap( const siginfo_t *siginfo, ucontext_t *ucontext )
+{
+#ifdef SI_KERNEL
+    const BYTE *ip = (const BYTE *)RIP_sig(ucontext);
+    BYTE instr[2];
+
+    if (siginfo->si_code != SI_KERNEL) return FALSE;
+    if (TRAP_sig(ucontext) == TRAP_x86_BPTFLT) return TRUE;
+    if (virtual_uninterrupted_read_memory( ip - 1, &instr[1], 1 ) != 1) return FALSE;
+    if (instr[1] == 0xcc) return TRUE;
+    return instr[1] == 0x03 && virtual_uninterrupted_read_memory( ip - 2, &instr[0], 1 ) == 1 &&
+           instr[0] == 0xcd;
+#else
+    return FALSE;
+#endif
+}
+
+
 /**********************************************************************
  *		trap_handler
  *
@@ -2671,7 +2699,7 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *sigcontext )
     rec.ExceptionAddress = (void *)RIP_sig(ucontext);
     save_context( &context, ucontext );
 
-    switch (TRAP_sig(ucontext))
+    switch (is_int3_trap( siginfo, ucontext ) ? TRAP_x86_BPTFLT : TRAP_sig(ucontext))
     {
     case TRAP_x86_TRCTRAP:
         rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
@@ -2788,7 +2816,8 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
     ucontext_t *ucontext = init_handler( sigcontext );
 
-    if (!is_inside_syscall( RSP_sig(ucontext) )) user_mode_abort_thread( 0, get_syscall_frame() );
+    if (!ntdll_get_thread_data()->system_thread && !is_inside_syscall( RSP_sig(ucontext) ))
+        user_mode_abort_thread( 0, get_syscall_frame() );
     abort_thread( 0 );
 }
 
@@ -2802,7 +2831,11 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
     ucontext_t *ucontext = init_handler( sigcontext );
 
-    if (is_inside_syscall( RSP_sig(ucontext) ))
+    if (ntdll_get_thread_data()->system_thread)
+    {
+        server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
+    }
+    else if (is_inside_syscall( RSP_sig(ucontext) ))
     {
         struct syscall_frame *frame = get_syscall_frame();
         ULONG64 saved_compaction = 0;
@@ -2860,6 +2893,9 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 }
 
 #if defined(__APPLE__) || defined(__linux__)
+
+static BOOL use_eos_syscall_hack;
+
 /**********************************************************************
  *		sigsys_handler
  *
@@ -2886,6 +2922,33 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, 0x700100000000, 0x7fffffff0000 - 0x700100000000,
                &thread_data->syscall_dispatch );
         RIP_sig(ucontext) -= 2;
+        return;
+    }
+
+    /* HACK: The EOS version of easy anti cheat executes linux syscalls in a high address
+     * to evade the older seccomp based syscall emulation. It maps a page at
+     * 0x700100000000 and uses it to execute syscalls.
+     * The child process does more of the same but at different address.
+     * Detect this case and execute the linux syscall instead. */
+    if ((long)RIP_sig(ucontext) >= 0x700100000000 && use_eos_syscall_hack)
+    {
+        /* block syscall user dispatch, if it was already blocked we wont be in this handler */
+        __asm__ (
+            "movq %%gs:0x30,%%r13\n\t"
+            "movb $0, 0x340(%%r13)\n\t"
+            ::: "r13"
+        );
+
+        RAX_sig(ucontext) = syscall(RAX_sig(ucontext), RDI_sig(ucontext), RSI_sig(ucontext),
+                                    RDX_sig(ucontext), R10_sig(ucontext), R8_sig(ucontext),
+                                    R9_sig(ucontext));
+
+        /* restore syscall user dispatch state */
+        __asm__ (
+            "movq %%gs:0x30,%%r13\n\t"
+            "movb $1, 0x340(%%r13)\n\t"
+            ::: "r13"
+        );
         return;
     }
 #endif
@@ -3097,6 +3160,7 @@ void signal_init_process(void)
 #ifdef __linux__
     if (syscall_dispatch_enabled)
     {
+        const char *env;
         struct sigaction act;
 
         if (sigaction( SIGSYS, NULL, &act ) == -1)
@@ -3108,6 +3172,12 @@ void signal_init_process(void)
         {
             WARN_(seh)( "could not find library containing signal restorer trampoline\n" );
             syscall_dispatch_enabled = FALSE;
+        }
+        else
+        {
+            /* We don't unset the env since child processes also need to inherit the same syscall hack */
+            use_eos_syscall_hack = (env = getenv("PROTON_SYSCALL_HACK")) && !strcmp(env, "1");
+            if (use_eos_syscall_hack) ERR_(seh)("Using EAC bootstrapper (EOS) syscall workaround!\n");
         }
     }
 #endif

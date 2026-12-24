@@ -43,6 +43,7 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
 WINE_DECLARE_DEBUG_CHANNEL(snoop);
 WINE_DECLARE_DEBUG_CHANNEL(loaddll);
 WINE_DECLARE_DEBUG_CHANNEL(imports);
+WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
 #ifdef _WIN64
 #define DEFAULT_SECURITY_COOKIE_64  (((ULONGLONG)0x00002b99 << 32) | 0x2ddfa232)
@@ -88,9 +89,14 @@ static const WCHAR system_dir[] = L"C:\\windows\\system32\\";
 /* system search path */
 static const WCHAR system_path[] = L"C:\\windows\\system32;C:\\windows\\system;C:\\windows;C:\\Program Files (x86)\\Steam";
 
+#define IS_OPTION_TRUE(ch) ((ch) == 'y' || (ch) == 'Y' || (ch) == 't' || (ch) == 'T' || (ch) == '1')
+
+
 static BOOL is_prefix_bootstrap;  /* are we bootstrapping the prefix? */
 static BOOL imports_fixup_done = FALSE;  /* set once the imports have been fixed up, before attaching them */
 static BOOL process_detaching = FALSE;  /* set on process detach to avoid deadlocks with thread detach */
+static BOOL process_exiting;           /* RtlExitUserProcess has terminated the other threads */
+static DWORD process_exit_status;
 static int free_lib_count;   /* recursion depth of LdrUnloadDll calls */
 static LONG path_safe_mode;  /* path mode set by RtlSetSearchPathMode */
 static LONG dll_safe_mode = 1;  /* dll search mode */
@@ -107,6 +113,8 @@ struct dll_dir_entry
 };
 
 static struct list dll_dir_list = LIST_INIT( dll_dir_list );  /* extra dirs from LdrAddDllDirectory */
+
+static BOOL hide_wine_exports = FALSE;  /* try to hide ntdll wine exports from applications */
 
 struct ldr_notification
 {
@@ -2144,6 +2152,96 @@ NTSTATUS WINAPI LdrUnlockLoaderLock( ULONG flags, ULONG_PTR magic )
 }
 
 
+/***********************************************************************
+ *           hidden_exports_init
+ *
+ * Initializes the hide_wine_exports options.
+ */
+static void hidden_exports_init( const WCHAR *appname )
+{
+    static const WCHAR configW[] = {'S','o','f','t','w','a','r','e','\\','W','i','n','e',0};
+    static const WCHAR appdefaultsW[] = {'A','p','p','D','e','f','a','u','l','t','s','\\',0};
+    static const WCHAR hideWineExports[] = {'H','i','d','e','W','i','n','e','E','x','p','o','r','t','s',0};
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING nameW;
+    HANDLE root, config_key, hkey;
+    BOOL got_hide_wine_exports = FALSE;
+    char tmp[80];
+    DWORD dummy;
+
+    RtlOpenCurrentUser( KEY_ALL_ACCESS, &root );
+    attr.Length = sizeof(attr);
+    attr.RootDirectory = root;
+    attr.ObjectName = &nameW;
+    attr.Attributes = OBJ_CASE_INSENSITIVE;
+    attr.SecurityDescriptor = NULL;
+    attr.SecurityQualityOfService = NULL;
+    RtlInitUnicodeString( &nameW, configW );
+
+    /* @@ Wine registry key: HKCU\Software\Wine */
+    if (NtOpenKey( &config_key, KEY_QUERY_VALUE, &attr )) config_key = 0;
+    NtClose( root );
+    if (!config_key) return;
+
+    if (appname && *appname)
+    {
+        const WCHAR *p;
+        WCHAR appversion[MAX_PATH+20];
+
+        if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
+        if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
+
+        wcscpy( appversion, appdefaultsW );
+        wcscat( appversion, appname );
+        RtlInitUnicodeString( &nameW, appversion );
+        attr.RootDirectory = config_key;
+
+        /* @@ Wine registry key: HKCU\Software\Wine\AppDefaults\app.exe */
+        if (!NtOpenKey( &hkey, KEY_QUERY_VALUE, &attr ))
+        {
+            TRACE( "getting HideWineExports from %s\n", debugstr_w(appversion) );
+
+            RtlInitUnicodeString( &nameW, hideWineExports );
+            if (!NtQueryValueKey( hkey, &nameW, KeyValuePartialInformation, tmp, sizeof(tmp), &dummy ))
+            {
+                WCHAR *str = (WCHAR *)((KEY_VALUE_PARTIAL_INFORMATION *)tmp)->Data;
+                hide_wine_exports = IS_OPTION_TRUE( str[0] );
+                got_hide_wine_exports = TRUE;
+            }
+
+            NtClose( hkey );
+        }
+    }
+
+    if (!got_hide_wine_exports)
+    {
+        TRACE( "getting default HideWineExports\n" );
+
+        RtlInitUnicodeString( &nameW, hideWineExports );
+        if (!NtQueryValueKey( config_key, &nameW, KeyValuePartialInformation, tmp, sizeof(tmp), &dummy ))
+        {
+            WCHAR *str = (WCHAR *)((KEY_VALUE_PARTIAL_INFORMATION *)tmp)->Data;
+            hide_wine_exports = IS_OPTION_TRUE( str[0] );
+        }
+    }
+
+    NtClose( config_key );
+}
+
+
+/***********************************************************************
+ *           is_hidden_export
+ *
+ * Checks if a specific export should be hidden.
+ */
+static BOOL is_hidden_export( void *proc )
+{
+    return hide_wine_exports && (proc == &wine_get_version ||
+                                 proc == &wine_get_build_id ||
+                                 proc == &wine_get_host_version);
+}
+
+
 /******************************************************************
  *		LdrGetProcedureAddress  (NTDLL.@)
  */
@@ -2164,7 +2262,7 @@ NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
     {
         void *proc = name ? find_named_export( module, exports, exp_size, name->Buffer, -1, NULL, wm, TRUE )
                           : find_ordinal_export( module, exports, exp_size, ord - exports->Base, NULL, wm, TRUE );
-        if (proc)
+        if (proc && !is_hidden_export( proc ))
         {
             *address = proc;
             ret = STATUS_SUCCESS;
@@ -2492,6 +2590,8 @@ static void build_ntdll_module(void)
     node_ntdll = wm->ldr.DdagNode;
     if (TRACE_ON(relay)) RELAY_SetupDLL( module );
     TRACE_(loaddll)( "Loaded %s at %p: builtin\n", debugstr_w(wm->ldr.FullDllName.Buffer), module);
+
+    hidden_exports_init( wm->ldr.FullDllName.Buffer );
 }
 
 
@@ -3501,6 +3601,90 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
 
 
 /***********************************************************************
+ *	load_dll_optiscaler_hack
+ *
+ * Very silly hack to inject optiscaler
+ */
+BOOL load_dll_optiscaler_hack(LPCWSTR name, LPWSTR override, DWORD size)
+{
+    static WCHAR dllW[32] = {0};
+    static INT cached = -1;
+    UNICODE_STRING overrideW;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+    HANDLE handle;
+
+    if ( cached == -1 ) {
+        cached = get_env( L"WINE_OPTISCALER_NAME", dllW, sizeof(dllW));
+        if ( !cached ) return FALSE;
+    }
+
+    if ( cached && !_wcsicmp( name, dllW ) )
+    {
+        swprintf( override, size, L"\\??\\c:\\windows\\system32\\umu\\%s", dllW );
+        if ( cached != 2 )
+        {
+            RtlInitUnicodeString( &overrideW, override );
+            InitializeObjectAttributes( &attr, &overrideW, OBJ_CASE_INSENSITIVE, 0, NULL );
+            status = NtOpenFile( &handle, GENERIC_READ | SYNCHRONIZE, &attr, &io,
+                                 FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE );
+            TRACE ( "trying to open %s, status=%lx\n", debugstr_w(override), status );
+            NtClose( handle );
+            RtlFreeUnicodeString( &overrideW );
+            if ( !status ) cached = 2;
+        }
+        return cached == 2;
+    }
+
+    return FALSE;
+}
+
+
+/***********************************************************************
+ *	load_dll_streamline_hack
+ *
+ * Redirect NVIDIA Streamline modules (sl.*.dll) to the upgraded copy that
+ * protonfixes installs when WINE_UPSCALER_REPLACE contains "streamline".
+ * This also covers static imports of sl.interposer.dll, and only applies to
+ * files that exist in the upgraded copy.
+ */
+static BOOL load_dll_streamline_hack( const WCHAR *name, WCHAR *override, DWORD size )
+{
+    static const WCHAR dirW[] = L"\\??\\c:\\windows\\system32\\umu\\streamline\\";
+    static INT enabled = -1;
+    FILE_BASIC_INFORMATION info;
+    UNICODE_STRING overrideW;
+    OBJECT_ATTRIBUTES attr;
+    const WCHAR *base, *p;
+    WCHAR envW[64];
+    size_t len;
+
+    if (enabled == -1)
+        enabled = get_env( L"WINE_UPSCALER_REPLACE", envW, sizeof(envW) ) && wcsstr( envW, L"streamline" );
+    if (!enabled) return FALSE;
+
+    base = name;
+    if ((p = wcsrchr( base, '\\' ))) base = p + 1;
+    if ((p = wcsrchr( base, '/' ))) base = p + 1;
+    len = wcslen( base );
+    if (len < 8 || wcsnicmp( base, L"sl.", 3 ) || wcsicmp( base + len - 4, L".dll" )) return FALSE;
+    if (ARRAY_SIZE(dirW) + len > size) return FALSE;
+
+    swprintf( override, size, L"%s%s", dirW, base );
+    RtlInitUnicodeString( &overrideW, override );
+    InitializeObjectAttributes( &attr, &overrideW, OBJ_CASE_INSENSITIVE, 0, NULL );
+    if (NtQueryAttributesFile( &attr, &info ))
+    {
+        override[0] = 0;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+
+/***********************************************************************
  *	load_dll  (internal)
  *
  * Load a PE style module according to the load order.
@@ -3515,6 +3699,8 @@ static NTSTATUS load_dll( const WCHAR *load_path, const WCHAR *libname, DWORD fl
     NTSTATUS nts = STATUS_DLL_NOT_FOUND;
     BOOL redirected;
     void *prev;
+    WCHAR override[260] = {0};
+    BOOL do_override = FALSE;
 
     TRACE( "looking for %s in %s\n", debugstr_w(libname), debugstr_w(load_path) );
 
@@ -3523,7 +3709,10 @@ static NTSTATUS load_dll( const WCHAR *load_path, const WCHAR *libname, DWORD fl
 
     if (nts)
     {
-        nts = find_dll_file( load_path, libname, &nt_name, pwm, &mapping, &image_info, &id,
+        if ( (do_override = load_dll_optiscaler_hack(libname, override, ARRAY_SIZE(override))) ||
+             (do_override = load_dll_streamline_hack(libname, override, ARRAY_SIZE(override))) )
+            FIXME ( "HACK: redirecting %s to %s\n", debugstr_w(libname), debugstr_w(override) );
+        nts = find_dll_file( load_path, do_override ? override : libname, &nt_name, pwm, &mapping, &image_info, &id,
                              &redirected, FALSE );
         system = FALSE;
     }
@@ -4121,6 +4310,7 @@ void WINAPI LdrShutdownProcess(void)
     process_detach();
 }
 
+extern const char * CDECL wine_get_version(void);
 
 /******************************************************************
  *		RtlExitUserProcess (NTDLL.@)
@@ -4130,8 +4320,18 @@ void WINAPI RtlExitUserProcess( DWORD status )
     RtlEnterCriticalSection( &loader_section );
     RtlAcquirePebLock();
     NtTerminateProcess( 0, status );
+    process_exit_status = status;
+    process_exiting = TRUE;
     LdrShutdownProcess();
     for (;;) NtTerminateProcess( GetCurrentProcess(), status );
+}
+
+/* Called only when acquiring a lock would block. Never run cleanup with
+ * fabricated ownership of a lock left behind by a terminated thread. */
+void terminate_process_on_shutdown(void)
+{
+    if (process_exiting && process_detaching)
+        for (;;) NtTerminateProcess( GetCurrentProcess(), process_exit_status );
 }
 
 /******************************************************************
@@ -4623,6 +4823,60 @@ static void release_address_space(void)
 #endif
 }
 
+/***********************************************************************
+ *           load_preload_dlls
+ *
+ * PROTON_PRELOAD_DLLS loads extra DLLs into a process after its own imports
+ * are initialized and before its entry point runs, like a DLL injector would.
+ * Entries are separated by ';'. An "app.exe=" prefix on an entry limits it,
+ * and the entries after it, to processes running app.exe ("*=" applies them
+ * to every process again). Without a prefix, an entry applies to every
+ * process. Paths are Windows paths, or names found through the normal DLL
+ * search order.
+ *
+ * PROTON_PRELOAD_DLLS="MonsterHunterWorld.exe=C:\mods\a.dll;C:\mods\b.dll"
+ */
+static void load_preload_dlls(void)
+{
+    const WCHAR *app = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer, *p;
+    UNICODE_STRING value, name;
+    WCHAR *entry, *next, *end, *eq;
+    BOOL applies = TRUE;
+    HMODULE module;
+    NTSTATUS status;
+
+    if (get_env_var( L"PROTON_PRELOAD_DLLS", 0, &value )) return;
+
+    if (app && (p = wcsrchr( app, '\\' ))) app = p + 1;
+    if (app && (p = wcsrchr( app, '/' ))) app = p + 1;
+
+    for (entry = value.Buffer; entry; entry = next)
+    {
+        if ((next = wcschr( entry, ';' ))) *next++ = 0;
+        while (*entry == ' ') entry++;
+
+        if ((eq = wcschr( entry, '=' )))
+        {
+            *eq = 0;
+            for (end = eq; end > entry && end[-1] == ' '; end--) end[-1] = 0;
+            applies = !wcscmp( entry, L"*" ) || (app && !wcsicmp( entry, app ));
+            for (entry = eq + 1; *entry == ' '; entry++) ;
+        }
+        for (end = entry + wcslen( entry ); end > entry && end[-1] == ' '; end--) end[-1] = 0;
+        if (!*entry || !applies) continue;
+
+        RtlInitUnicodeString( &name, entry );
+        if ((status = LdrLoadDll( NULL, 0, &name, &module )))
+            ERR( "PROTON_PRELOAD_DLLS: failed to load %s into %s, status %#lx\n",
+                 debugstr_w(entry), debugstr_w(app), status );
+        else
+            MESSAGE( "wine: PROTON_PRELOAD_DLLS: loaded %s into %s\n", debugstr_w(entry), debugstr_w(app) );
+    }
+
+    RtlFreeHeap( GetProcessHeap(), 0, value.Buffer );
+}
+
+
 /******************************************************************
  *		loader_init
  *
@@ -4631,6 +4885,9 @@ static void release_address_space(void)
  */
 void loader_init( CONTEXT *context, void **entry )
 {
+    OBJECT_ATTRIBUTES staging_event_attr;
+    UNICODE_STRING staging_event_string;
+    HANDLE staging_event;
     static int attach_done;
     NTSTATUS status;
     ULONG_PTR cookie, port = 0;
@@ -4752,6 +5009,20 @@ void loader_init( CONTEXT *context, void **entry )
         }
 
         wm = get_modref( NtCurrentTeb()->Peb->ImageBaseAddress );
+        /* This hunk occasionally applies in the wrong place;
+         * add a comment here to try to prevent that. */
+    }
+    RtlInitUnicodeString( &staging_event_string, L"\\__wine_staging_warn_event" );
+    InitializeObjectAttributes( &staging_event_attr, &staging_event_string, OBJ_OPENIF, NULL, NULL );
+    if (NtCreateEvent( &staging_event, EVENT_ALL_ACCESS, &staging_event_attr, NotificationEvent, FALSE ) == STATUS_SUCCESS)
+    {
+        FIXME_(winediag)("wine-staging %s is a testing version containing experimental patches.\n", wine_get_version());
+        FIXME_(winediag)("Please mention your exact version when filing bug reports on winehq.org.\n");
+    }
+    else
+    {
+        WARN_(winediag)("wine-staging %s is a testing version containing experimental patches.\n", wine_get_version());
+        NtClose( staging_event );
     }
 
     NtCurrentTeb()->FlsSlots = fls_alloc_data();
@@ -4789,6 +5060,8 @@ void loader_init( CONTEXT *context, void **entry )
         release_address_space();
         if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, DLL_PROCESS_ATTACH );
         if (wm->ldr.ActivationContext) RtlDeactivateActivationContext( 0, cookie );
+
+        load_preload_dlls();
 
         NtQueryInformationProcess( GetCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL );
         if (port) process_breakpoint();

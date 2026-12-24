@@ -409,7 +409,13 @@ int receive_fd( struct process *process )
     {
         struct thread *thread;
 
-        if (data.tid) thread = get_thread_from_id( data.tid );
+        if (data.tid)
+        {
+            /* the sender may be gone already, which must not fail the current request */
+            unsigned int error = get_error();
+            thread = get_thread_from_id( data.tid );
+            set_error( error );
+        }
         else thread = (struct thread *)grab_object( get_process_first_thread( process ));
 
         if (!thread || thread->process != process || thread->state == TERMINATED)
@@ -591,7 +597,8 @@ static void master_socket_poll_event( struct fd *fd, int event )
         if (thread) clear_error();
         if ((process = create_process( client, thread ? thread->process : NULL, 0, NULL, NULL, NULL, 0, NULL )))
         {
-            create_thread( -1, process, NULL );
+            struct thread *main_thread = create_thread( -1, process, NULL );
+            if (main_thread) add_process_thread( process, main_thread );
             release_object( process );
         }
     }

@@ -200,6 +200,7 @@ struct gl_drawable
 {
     struct opengl_drawable         base;
     GLXDrawable                    drawable;     /* drawable for rendering with GL */
+    BOOL                           x11_window;    /* drawable is the client X window */
 };
 
 static struct gl_drawable *impl_from_opengl_drawable( struct opengl_drawable *base )
@@ -228,6 +229,19 @@ static BOOL has_swap_control_tear = FALSE;
 static BOOL has_swap_method = FALSE;
 
 static const BOOL is_win64 = sizeof(void *) > sizeof(int);
+
+static BOOL steam_overlay_uses_x11_drawables(void)
+{
+    static int enabled = -1;
+    const char *preload;
+
+    if (enabled != -1) return enabled;
+
+    preload = getenv("LD_PRELOAD");
+    enabled = preload && strstr(preload, "gameoverlayrenderer.so");
+    if (enabled) TRACE("Using X11 windows as GLX drawables for Steam overlay compatibility.\n");
+    return enabled;
+}
 
 static BOOL glxRequireVersion(int requiredVersion);
 
@@ -908,7 +922,7 @@ static void x11drv_surface_destroy( struct opengl_drawable *base )
 
     TRACE( "drawable %s\n", debugstr_opengl_drawable( base ) );
 
-    if (gl->drawable) pglXDestroyWindow( gdi_display, gl->drawable );
+    if (gl->drawable && !gl->x11_window) pglXDestroyWindow( gdi_display, gl->drawable );
 }
 
 static BOOL set_swap_interval( struct gl_drawable *gl, int interval )
@@ -976,7 +990,12 @@ static BOOL x11drv_surface_create( HWND hwnd, BOOL raw, int format, struct openg
     client_surface_release( client );
     if (!gl) return FALSE;
 
-    if (!(gl->drawable = pglXCreateWindow( gdi_display, fmt->fbconfig, window, NULL )))
+    if (steam_overlay_uses_x11_drawables() && fmt->visual)
+    {
+        gl->drawable = window;
+        gl->x11_window = TRUE;
+    }
+    else if (!(gl->drawable = pglXCreateWindow( gdi_display, fmt->fbconfig, window, NULL )))
     {
         opengl_drawable_release( &gl->base );
         return FALSE;
@@ -1472,11 +1491,23 @@ static BOOL x11drv_surface_swap( struct opengl_drawable *base )
     struct wgl_context *wgl_ctx = NtCurrentTeb()->glContext;
     INT64 ust, msc, sbc, target_sbc = 0;
     float viewport_old[4], viewport[4];
-    BOOL offscreen;
+    GLint full_viewport_old[4];
+    BOOL offscreen, full_viewport = FALSE;
+    RECT content;
 
     TRACE( "drawable %s\n", debugstr_opengl_drawable( base ) );
 
     if (wgl_ctx && wgl_ctx->has_GL_ARB_viewport_array) funcs->p_glGetFloati_v( GL_VIEWPORT, 0, viewport_old );
+
+    /* when the drawable covers a whole pillarboxed window, present with a
+     * viewport covering it, swap hooks such as the Steam overlay use it */
+    content = base->client->content_rect;
+    if (ctx && !IsRectEmpty( &content ) && base->client->drawable_size.cx > 0)
+    {
+        funcs->p_glGetIntegerv( GL_VIEWPORT, full_viewport_old );
+        funcs->p_glViewport( 0, 0, base->client->drawable_size.cx, base->client->drawable_size.cy );
+        full_viewport = TRUE;
+    }
 
     if (!(offscreen = InterlockedCompareExchange( &base->client->offscreen, 0, 0 )) ||
         !ctx || !pglXSwapBuffersMscOML) pglXSwapBuffers( gdi_display, gl->drawable );
@@ -1486,6 +1517,9 @@ static BOOL x11drv_surface_swap( struct opengl_drawable *base )
         target_sbc = pglXSwapBuffersMscOML( gdi_display, gl->drawable, 0, 0, 0 );
         if (pglXWaitForSbcOML) pglXWaitForSbcOML( gdi_display, gl->drawable, target_sbc, &ust, &msc, &sbc );
     }
+
+    if (full_viewport)
+        funcs->p_glViewport( full_viewport_old[0], full_viewport_old[1], full_viewport_old[2], full_viewport_old[3] );
 
     if (wgl_ctx && wgl_ctx->has_GL_ARB_viewport_array)
     {

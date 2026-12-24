@@ -34,11 +34,13 @@
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(win);
+WINE_DECLARE_DEBUG_CHANNEL(focus);
 
 #define USER_HANDLE_TO_INDEX(hwnd) ((LOWORD(hwnd) - FIRST_USER_HANDLE) >> 1)
 #define USER_HANDLE_FROM_INDEX(index, generation) UlongToHandle( (index << 1) + FIRST_USER_HANDLE + (generation << 16) )
 
 static void *client_objects[MAX_USER_HANDLES];
+static struct list window_objects = LIST_INIT(window_objects);
 
 #define SWP_AGG_NOGEOMETRYCHANGE \
     (SWP_NOSIZE | SWP_NOCLIENTSIZE | SWP_NOZORDER)
@@ -55,6 +57,8 @@ static void *client_objects[MAX_USER_HANDLES];
 
 static volatile unsigned int startup_info_flags;
 static unsigned int startup_show_window;
+
+static HWND window_from_point_excluding_root( HWND hwnd, POINT pt );
 
 static unsigned int set_startup_info_flags( unsigned int mask, unsigned int flags )
 {
@@ -279,35 +283,41 @@ void *free_user_handle( HANDLE handle, unsigned short type )
 static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct list client_surfaces = LIST_INIT( client_surfaces );
 
+static void client_surface_detach_locked( struct client_surface *surface )
+{
+    if (!surface->hwnd) return;
+
+    list_remove( &surface->entry );
+    surface->funcs->detach( surface );
+    surface->hwnd = NULL;
+}
+
+static void client_surface_release_locked( struct client_surface *surface )
+{
+    ULONG ref = InterlockedDecrement( &surface->ref );
+    TRACE( "%s decreasing refcount to %u\n", debugstr_client_surface( surface ), ref );
+
+    if (!ref)
+    {
+        client_surface_detach_locked( surface );
+        surface->funcs->destroy( surface );
+        free( surface );
+    }
+}
+
 void detach_client_surfaces( HWND hwnd )
 {
-    struct list detached = LIST_INIT( detached );
     struct client_surface *surface, *next;
 
     pthread_mutex_lock( &surfaces_lock );
 
     LIST_FOR_EACH_ENTRY_SAFE( surface, next, &client_surfaces, struct client_surface, entry )
-    {
-        if (surface->hwnd != hwnd) continue;
-
-        list_remove( &surface->entry );
-        list_add_tail( &detached, &surface->entry );
-        client_surface_add_ref( surface );
-
-        surface->funcs->detach( surface );
-        surface->hwnd = NULL;
-    }
+        if (surface->hwnd == hwnd) client_surface_detach_locked( surface );
 
     pthread_mutex_unlock( &surfaces_lock );
-
-    LIST_FOR_EACH_ENTRY_SAFE( surface, next, &detached, struct client_surface, entry )
-    {
-        list_remove( &surface->entry );
-        client_surface_release( surface );
-    }
 }
 
-static void update_client_surfaces( HWND hwnd )
+void update_client_surfaces( HWND hwnd )
 {
     struct client_surface *surface, *next;
 
@@ -330,6 +340,7 @@ void *client_surface_create( UINT size, const struct client_surface_funcs *funcs
     if (!(surface = calloc( 1, size ))) return NULL;
     surface->funcs = funcs;
     surface->ref = 1;
+    surface->presentation_owner = TRUE;
     surface->hwnd = hwnd;
     list_init( &surface->entry );
 
@@ -345,28 +356,24 @@ void client_surface_add_ref( struct client_surface *surface )
 
 void client_surface_release( struct client_surface *surface )
 {
-    ULONG ref = InterlockedDecrement( &surface->ref );
-    TRACE( "%s decreasing refcount to %u\n", debugstr_client_surface( surface ), ref );
+    pthread_mutex_lock( &surfaces_lock );
+    client_surface_release_locked( surface );
+    pthread_mutex_unlock( &surfaces_lock );
+}
 
-    if (!ref)
-    {
-        pthread_mutex_lock( &surfaces_lock );
-        if (surface->hwnd)
-        {
-            surface->funcs->detach( surface );
-            list_remove( &surface->entry );
-        }
-        pthread_mutex_unlock( &surfaces_lock );
+void client_surface_invalidate_presentation( struct client_surface *surface )
+{
+    LONG generation = InterlockedIncrement( &surface->presentation_generation );
 
-        surface->funcs->destroy( surface );
-        free( surface );
-    }
+    TRACE( "%s advanced presentation generation to %d\n",
+           debugstr_client_surface( surface ), generation );
 }
 
 void client_surface_present( struct client_surface *surface )
 {
+    struct window_surface *window_surface = NULL;
     HDC hdc = 0;
-    HWND hwnd;
+    HWND hwnd, child = 0;
 
     pthread_mutex_lock( &surfaces_lock );
     if ((hwnd = surface->hwnd))
@@ -374,8 +381,64 @@ void client_surface_present( struct client_surface *surface )
         if (surface->offscreen) hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE );
         surface->funcs->present( surface, hdc );
         if (hdc) NtUserReleaseDC( hwnd, hdc );
+        if (!surface->offscreen && ReadAcquire( &surface->presentation_owner ) &&
+            !user_driver->dc_funcs.pPutImage &&
+            !(window_surface = window_surface_get( hwnd )))
+            child = hwnd;
     }
     pthread_mutex_unlock( &surfaces_lock );
+
+    /* A native frame supersedes GDI drawn over the same window, but not GDI
+     * from its children. Flush only after dropping the client-surface lock. */
+    if (window_surface)
+    {
+        window_surface_clear_self_paint( window_surface );
+        window_surface_release( window_surface );
+    }
+    else if (child) window_surface_clear_child_self_paint( child );
+}
+
+/* Tells the driver that a swapchain is about to present to the surface through
+ * host WSI, and whether the frame can be discarded instead. Returns FALSE if it
+ * should be. A driver calls it for its OpenGL drawables, which present through
+ * host WSI as well. */
+BOOL client_surface_prepare_present( struct client_surface *surface, BOOL superseded, BOOL discardable )
+{
+    BOOL ret = TRUE;
+
+    pthread_mutex_lock( &surfaces_lock );
+    /* only a driver that selects a presenter for the window has something to prepare */
+    if (surface->hwnd && surface->funcs->is_presentation_candidate && surface->funcs->prepare_present)
+        ret = surface->funcs->prepare_present( surface, superseded, discardable );
+    pthread_mutex_unlock( &surfaces_lock );
+    return ret;
+}
+
+/* Tells the driver that the present it was told about with client_surface_prepare_present() is over.
+ * Every such call is followed by this one, also where the present failed or the surface has been
+ * detached from its window since. */
+void client_surface_finish_present( struct client_surface *surface )
+{
+    pthread_mutex_lock( &surfaces_lock );
+    if (surface->funcs->finish_present) surface->funcs->finish_present( surface );
+    pthread_mutex_unlock( &surfaces_lock );
+}
+
+/* Asks the driver whether a frame that is about to be queued to the surface through host WSI should
+ * be discarded instead. The host waits for the compositor to take the previous frame when that one
+ * had a present mode that waits, and will wait for this one when wait is set, for as long as the
+ * compositor does not show the surface. The driver may wait for the previous frame itself, so this is
+ * called without the surfaces lock, by a caller that holds a reference to the surface. */
+BOOL client_surface_throttle_present( struct client_surface *surface, BOOL wait )
+{
+    if (!surface->funcs->throttle_present) return TRUE;
+    return surface->funcs->throttle_present( surface, wait );
+}
+
+/* Tells the driver whether the host took the frame that client_surface_throttle_present() let through. */
+void client_surface_throttle_present_done( struct client_surface *surface, BOOL queued )
+{
+    if (surface->funcs->throttle_present_done) surface->funcs->throttle_present_done( surface, queued );
 }
 
 void client_surface_update( struct client_surface *surface )
@@ -385,9 +448,61 @@ void client_surface_update( struct client_surface *surface )
     pthread_mutex_unlock( &surfaces_lock );
 }
 
+BOOL client_surface_is_presentation_candidate( struct client_surface *surface )
+{
+    BOOL ret = TRUE;
+
+    pthread_mutex_lock( &surfaces_lock );
+    if (surface->hwnd && surface->funcs->is_presentation_candidate)
+        ret = surface->funcs->is_presentation_candidate( surface );
+    pthread_mutex_unlock( &surfaces_lock );
+    return ret;
+}
+
+BOOL client_surface_activate( struct client_surface *surface, BOOL native,
+                              struct client_surface **owner )
+{
+    struct client_surface *selected = surface;
+    BOOL ret;
+
+    if (owner) *owner = NULL;
+
+    pthread_mutex_lock( &surfaces_lock );
+    InterlockedIncrement( &surface->active_ref );
+    if (native) InterlockedIncrement( &surface->native_ref );
+    if (surface->hwnd && surface->funcs->activate)
+        selected = surface->funcs->activate( surface );
+    ret = selected == surface;
+    if (!ret && selected && owner)
+    {
+        client_surface_add_ref( selected );
+        *owner = selected;
+    }
+    pthread_mutex_unlock( &surfaces_lock );
+    return ret;
+}
+
+void client_surface_deactivate( struct client_surface *surface, BOOL native )
+{
+    pthread_mutex_lock( &surfaces_lock );
+    assert( surface->active_ref > 0 );
+    if (native)
+    {
+        assert( surface->native_ref > 0 );
+        InterlockedDecrement( &surface->native_ref );
+    }
+    InterlockedDecrement( &surface->active_ref );
+    if (surface->hwnd && surface->funcs->deactivate)
+        surface->funcs->deactivate( surface );
+    pthread_mutex_unlock( &surfaces_lock );
+}
+
 void add_window_client_surface( HWND hwnd, struct client_surface *surface )
 {
     pthread_mutex_lock( &surfaces_lock );
+
+    /* due to client surface reuse, this element may already be in the list */
+    if (!list_empty( &surface->entry )) list_remove( &surface->entry );
 
     surface->hwnd = hwnd;
     list_add_tail( &client_surfaces, &surface->entry );
@@ -460,6 +575,14 @@ BOOL is_desktop_window( HWND hwnd )
         if (LOWORD(thread_info->msg_window) == LOWORD(hwnd)) return TRUE;
     }
     return FALSE;
+}
+
+/* Check if window is the HWND_MESSAGE top parent, as far as this thread knows it. */
+static BOOL is_message_parent_window( HWND hwnd )
+{
+    struct ntuser_thread_info *thread_info = NtUserGetThreadInfo();
+
+    return thread_info->msg_window && hwnd == UlongToHandle( thread_info->msg_window );
 }
 
 /***********************************************************************
@@ -959,7 +1082,8 @@ BOOL is_window_visible( HWND hwnd )
     {
         for (i = 0; list[i+1]; i++)
             if (!(get_window_long( list[i], GWL_STYLE ) & WS_VISIBLE)) break;
-        retval = !list[i+1] && (list[i] == get_desktop_window());  /* top message window isn't visible */
+        /* top message window isn't visible */
+        retval = !list[i+1] && !is_message_parent_window( list[i] );
     }
     free( list );
     return retval;
@@ -988,7 +1112,8 @@ BOOL is_window_drawable( HWND hwnd, BOOL icon )
         for (i = 0; list[i+1]; i++)
             if ((get_window_long( list[i], GWL_STYLE ) & (WS_VISIBLE|WS_MINIMIZE)) != WS_VISIBLE)
                 break;
-        retval = !list[i+1] && (list[i] == get_desktop_window());  /* top message window isn't visible */
+        /* top message window isn't visible */
+        retval = !list[i+1] && !is_message_parent_window( list[i] );
     }
     free( list );
     return retval;
@@ -1619,6 +1744,8 @@ LONG_PTR WINAPI NtUserSetWindowLongPtr( HWND hwnd, INT offset, LONG_PTR newval, 
     return set_window_long( hwnd, offset, sizeof(LONG_PTR), newval, ansi );
 }
 
+static void update_present_parent_state( HWND hwnd );
+
 BOOL set_window_pixel_format( HWND hwnd, int format, BOOL internal )
 {
     WND *win = get_win_ptr( hwnd );
@@ -1632,6 +1759,34 @@ BOOL set_window_pixel_format( HWND hwnd, int format, BOOL internal )
     }
     if (!internal) win->pixel_format = format;
     if (format && !win->clip_clients) changed = win->clip_clients = TRUE;
+    release_win_ptr( win );
+
+    if (changed)
+    {
+        update_window_state( hwnd );
+        update_present_parent_state( hwnd );
+    }
+    return TRUE;
+}
+
+BOOL set_window_surface_clip( HWND hwnd, BOOL enable )
+{
+    WND *win = get_win_ptr( hwnd );
+    BOOL changed = FALSE;
+
+    enable = enable != FALSE;
+
+    if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS)
+    {
+        NtUserPostMessage( hwnd, WM_WINE_SETWINDOWSURFACECLIP, enable, 0 );
+        return FALSE;
+    }
+
+    if (win->clip_from_parent != enable)
+    {
+        win->clip_from_parent = enable;
+        changed = TRUE;
+    }
     release_win_ptr( win );
 
     if (changed) update_window_state( hwnd );
@@ -1950,7 +2105,14 @@ static BOOL get_window_info( HWND hwnd, WINDOWINFO *info )
     return TRUE;
 }
 
-static NTSTATUS get_window_region( HWND hwnd, BOOL surface, HRGN *region, RECT *visible )
+enum window_region_type
+{
+    WINDOW_REGION_SHAPE,
+    WINDOW_REGION_SURFACE,
+    WINDOW_REGION_GDI_OVER_PRODUCER,
+};
+
+static NTSTATUS get_window_region( HWND hwnd, enum window_region_type type, HRGN *region, RECT *visible )
 {
     NTSTATUS status;
     RGNDATA *data;
@@ -1964,7 +2126,7 @@ static NTSTATUS get_window_region( HWND hwnd, BOOL surface, HRGN *region, RECT *
         SERVER_START_REQ( get_window_region )
         {
             req->window = wine_server_user_handle( hwnd );
-            req->surface = surface;
+            req->surface = type;
             wine_server_set_reply( req, data->Buffer, size );
             if (!(status = wine_server_call( req )))
             {
@@ -1989,43 +2151,145 @@ static NTSTATUS get_window_region( HWND hwnd, BOOL surface, HRGN *region, RECT *
     return status;
 }
 
+/* the client surface covering the window is punched out of the surface
+ * region, add back the visible children drawn into the surface */
+static void add_surface_children_region( HWND hwnd, HRGN region )
+{
+    HWND child;
+    HRGN child_rgn;
+    RECT rect;
+
+    for (child = NtUserGetWindowRelative( hwnd, GW_CHILD ); child;
+         child = NtUserGetWindowRelative( child, GW_HWNDNEXT ))
+    {
+        if (!(get_window_long( child, GWL_STYLE ) & WS_VISIBLE)) continue;
+        if (!get_window_rect( child, &rect, get_thread_dpi() )) continue;
+        if ((child_rgn = NtGdiCreateRectRgn( rect.left, rect.top, rect.right, rect.bottom )))
+        {
+            NtGdiCombineRgn( region, region, child_rgn, RGN_OR );
+            NtGdiDeleteObjectApp( child_rgn );
+        }
+    }
+}
+
 /***********************************************************************
  *           update_surface_region
  */
 static void update_surface_region( HWND hwnd )
 {
     WND *win = get_win_ptr( hwnd );
+    struct window_surface *surface;
     HRGN region, shape = 0;
+    DWORD ex_style;
     RECT visible;
 
     if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return;
-    if (!win->surface) goto done;
+    surface = win->surface;
+    ex_style = win->dwExStyle;
+    if (surface) window_surface_add_ref( surface );
+    release_win_ptr( win );
+    if (!surface) return;
 
-    if (get_window_region( hwnd, FALSE, &shape, &visible )) goto done;
+    /* Region setters may flush through the driver. Keep the surface alive,
+     * but do not hold the USER lock while acquiring driver locks. */
+    if (get_window_region( hwnd, WINDOW_REGION_SHAPE, &shape, &visible )) goto done;
     if (shape)
     {
         region = NtGdiCreateRectRgn( 0, 0, visible.right - visible.left, visible.bottom - visible.top );
         NtGdiCombineRgn( shape, shape, region, RGN_AND );
-        if (win->dwExStyle & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
+        if (ex_style & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
         NtGdiDeleteObjectApp( region );
     }
-    window_surface_set_shape( win->surface, shape );
+    window_surface_set_shape( surface, shape );
 
-    if (get_window_region( hwnd, TRUE, &region, &visible )) goto done;
-    if (!region) window_surface_set_clip( win->surface, shape );
+    if (get_window_region( hwnd, WINDOW_REGION_SURFACE, &region, &visible )) goto done;
+    if (!region) window_surface_set_clip( surface, shape );
     else
+    {
+        if (window_keeps_surface_for_children( hwnd )) add_surface_children_region( hwnd, region );
+        NtGdiOffsetRgn( region, -visible.left, -visible.top );
+        if (shape) NtGdiCombineRgn( region, region, shape, RGN_AND );
+        window_surface_set_clip( surface, region );
+        NtGdiDeleteObjectApp( region );
+    }
+
+    if (get_window_region( hwnd, WINDOW_REGION_GDI_OVER_PRODUCER, &region, &visible )) goto done;
+    if (region)
     {
         NtGdiOffsetRgn( region, -visible.left, -visible.top );
         if (shape) NtGdiCombineRgn( region, region, shape, RGN_AND );
-        window_surface_set_clip( win->surface, region );
+        window_surface_set_gdi_over_producer_region( surface, region );
         NtGdiDeleteObjectApp( region );
     }
+    else window_surface_set_gdi_over_producer_region( surface, 0 );
 
 done:
     if (shape) NtGdiDeleteObjectApp( shape );
-    release_win_ptr( win );
+    window_surface_release( surface );
 }
 
+
+static const WCHAR custom_frame_prop[] =
+    {'_','_','w','i','n','e','_','d','w','m','_','c','u','s','t','o','m','_','f','r','a','m','e',0};
+static const WCHAR frameless_window_prop[] =
+    {'_','_','w','i','n','e','_','w','i','n','3','2','u','_','f','r','a','m','e','l','e','s','s',0};
+
+static BOOL get_custom_frame( HWND hwnd )
+{
+    return NtUserGetProp( hwnd, custom_frame_prop ) != NULL;
+}
+
+static BOOL window_has_frame_style( UINT style )
+{
+    return !(style & WS_CHILD) && (style & (WS_CAPTION | WS_THICKFRAME));
+}
+
+static BOOL has_collapsed_frame( const RECT *window, const RECT *client, BOOL allow_small_frame )
+{
+    int left = client->left - window->left;
+    int top = client->top - window->top;
+    int right = window->right - client->right;
+    int bottom = window->bottom - client->bottom;
+
+    if (!left && !top && !right && !bottom) return TRUE;
+    return allow_small_frame && left >= 0 && top >= 0 && right >= 0 && bottom >= 0 &&
+           left <= 1 && top <= 1 && right <= 1 && bottom <= 1;
+}
+
+static BOOL has_collapsed_caption( UINT style, UINT ex_style,
+                                   const RECT *window, const RECT *client )
+{
+    RECT border = {0};
+    int border_top, top = client->top - window->top;
+
+    if ((style & WS_CAPTION) != WS_CAPTION) return FALSE;
+    if (top < 0 || client->left < window->left ||
+        client->right > window->right || client->bottom > window->bottom)
+        return FALSE;
+    if (!adjust_window_rect( &border, style & ~WS_DLGFRAME, FALSE, ex_style, get_system_dpi() ))
+        return FALSE;
+
+    border_top = max( 0, -border.top );
+    return top <= border_top;
+}
+
+static BOOL is_frameless_window( HWND hwnd, UINT style, UINT ex_style,
+    const struct window_rects *rects )
+{
+    if (!window_has_frame_style( style )) return FALSE;
+    if ((style & (WS_MAXIMIZE | WS_THICKFRAME)) == (WS_MAXIMIZE | WS_THICKFRAME) &&
+        (style & WS_CAPTION) != WS_CAPTION)
+        return TRUE;
+    return has_collapsed_frame( &rects->window, &rects->client, get_custom_frame( hwnd ) ) ||
+           has_collapsed_caption( style, ex_style, &rects->window, &rects->client );
+}
+
+static void update_frameless_window( HWND hwnd, WND *win )
+{
+    if (is_frameless_window( hwnd, win->dwStyle, win->dwExStyle, &win->rects ))
+        NtUserSetProp( hwnd, frameless_window_prop, (HANDLE)1 );
+    else NtUserRemoveProp( hwnd, frameless_window_prop );
+}
 
 static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
 {
@@ -2034,6 +2298,8 @@ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style,
 
     if (get_present_rect( hwnd, &rect, get_thread_dpi() )) return rect;
     if (IsRectEmpty( &rects->window ) || EqualRect( &rects->window, &rects->client ) || shaped || !decorated_mode) return rects->window;
+    /* Kept borders are non-client space; present only the client area. */
+    if (is_frameless_window( hwnd, style, ex_style, rects )) return rects->client;
     if (!user_driver->pGetWindowStyleMasks( hwnd, style, ex_style, &style_mask, &ex_style_mask )) return rects->window;
     if (!NtUserAdjustWindowRect( &rect, style & style_mask, FALSE, ex_style & ex_style_mask, dpi )) return rects->window;
 
@@ -2045,24 +2311,43 @@ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style,
     if (visible_rect.top >= visible_rect.bottom) visible_rect.bottom = visible_rect.top + 1;
     if (visible_rect.left >= visible_rect.right) visible_rect.right = visible_rect.left + 1;
 
+    /* fall back to the window rect if the client rect extends beyond the visible rect */
+    if (visible_rect.top > rects->client.top || visible_rect.bottom < rects->client.bottom) return rects->window;
+    if (visible_rect.left > rects->client.left || visible_rect.right < rects->client.right) return rects->window;
+
     TRACE( "hwnd %p, rects %s, style %#x, ex_style %#x -> visible_rect %s\n", hwnd,
            debugstr_window_rects( rects ), style, ex_style, wine_dbgstr_rect( &visible_rect ) );
     return visible_rect;
 }
 
 
-static BOOL get_surface_rect( const RECT *visible_rect, RECT *surface_rect )
+static BOOL get_surface_rect( const RECT *visible_rect, BOOL is_child, RECT *surface_rect )
 {
-    RECT virtual_rect = get_virtual_screen_rect( 0, MDT_RAW_DPI );
+    RECT virtual_rect = get_virtual_screen_rect( 0, MDT_RAW_DPI ), raw_rect = *visible_rect;
+    UINT dpi = get_thread_dpi();
 
     *surface_rect = *visible_rect;
 
+    /* The virtual screen rect is in raw coordinates, the visible rect of a toplevel window in those
+     * of the thread, and its surface is scaled to raw coordinates for the driver. In an emulated
+     * display mode a window that is larger than the screen was not cropped, and then scaled: a
+     * 3840x2160 window in a 1280x720 mode on a 3840x2160 monitor got a 11520x6528 surface.
+     * Compare and crop in raw coordinates. */
+    if (!is_child) raw_rect = map_rect_virt_to_raw( *visible_rect, dpi );
+
     /* crop surfaces which are larger than the virtual screen rect, some applications create huge windows */
-    if ((surface_rect->right - surface_rect->left > virtual_rect.right - virtual_rect.left ||
-         surface_rect->bottom - surface_rect->top > virtual_rect.bottom - virtual_rect.top) &&
-        !force_present_to_surface( visible_rect ) &&
-        !intersect_rect( surface_rect, surface_rect, &virtual_rect ))
-        return FALSE;
+    if ((raw_rect.right - raw_rect.left > virtual_rect.right - virtual_rect.left ||
+         raw_rect.bottom - raw_rect.top > virtual_rect.bottom - virtual_rect.top) &&
+        !force_present_to_surface( visible_rect ))
+    {
+        if (!intersect_rect( &raw_rect, &raw_rect, &virtual_rect )) return FALSE;
+        if (is_child) *surface_rect = raw_rect;
+        else
+        {
+            raw_rect = map_rect_raw_to_virt( raw_rect, dpi );
+            if (!intersect_rect( surface_rect, surface_rect, &raw_rect )) return FALSE;
+        }
+    }
     OffsetRect( surface_rect, -visible_rect->left, -visible_rect->top );
 
     /* round the surface coordinates to avoid re-creating them too often on resize */
@@ -2102,6 +2387,61 @@ static BOOL get_default_window_surface( HWND hwnd, const RECT *surface_rect, str
     return TRUE;
 }
 
+/* An exclusive fullscreen window keeps its contents scaled in a window
+ * surface; with a client surface covering it, child windows such as an edit
+ * control (Star Wars Galactic Battlegrounds' name prompt) would otherwise be
+ * drawn directly and unscaled. Keep the surface while children are shown, the
+ * driver shows them through the client surface. */
+BOOL window_keeps_surface_for_children( HWND hwnd )
+{
+    RECT present_rect;
+    BOOL ret = FALSE;
+    HWND child;
+    WND *win;
+
+    /* Only winex11 shows the children through its client window. Other
+     * drivers always keep the window surface, with the client surfaces punched
+     * out of it: adding the children back would cover the client surface
+     * (black main menu in Return to Krondor on winewayland). */
+    if (!user_driver->dc_funcs.pPutImage) return FALSE;
+    if (!get_present_rect( hwnd, &present_rect, get_thread_dpi() )) return FALSE;
+    for (child = NtUserGetWindowRelative( hwnd, GW_CHILD ); child;
+         child = NtUserGetWindowRelative( child, GW_HWNDNEXT ))
+    {
+        if (!(get_window_long( child, GWL_STYLE ) & WS_VISIBLE)) continue;
+        /* A child with client surfaces of its own (a pixel format) presents
+         * itself, and the client surfaces of its parent have to be clipped
+         * around it as for any other window. The DirectShow VMR7 video window
+         * is one: DirectDraw's windowed primary gives it a pixel format and
+         * copies the frames with GDI through a clipper. Return to Krondor
+         * shows it next to a plain child covering the whole window. */
+        if ((win = get_win_ptr( child )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
+        {
+            BOOL clip_clients = win->clip_clients;
+            release_win_ptr( win );
+            if (clip_clients) return FALSE;
+        }
+        ret = TRUE;
+    }
+    return ret;
+}
+
+/* a child was shown, hidden or got a pixel format: its exclusive fullscreen
+ * toplevel may need its window surface back, see window_keeps_surface_for_children */
+static void update_present_parent_state( HWND hwnd )
+{
+    HWND parent;
+    RECT present_rect;
+
+    /* only winex11 keeps the surface, see window_keeps_surface_for_children */
+    if (!user_driver->dc_funcs.pPutImage) return;
+    if (!(get_window_long( hwnd, GWL_STYLE ) & WS_CHILD)) return;
+    parent = NtUserGetAncestor( hwnd, GA_PARENT );
+    if (parent && parent == NtUserGetAncestor( hwnd, GA_ROOT ) &&
+        get_present_rect( parent, &present_rect, get_thread_dpi() ))
+        update_window_state( parent );
+}
+
 static BOOL window_clip_client_surfaces( HWND hwnd )
 {
     WND *win = get_win_ptr( hwnd );
@@ -2113,9 +2453,30 @@ static BOOL window_clip_client_surfaces( HWND hwnd )
     win_rect = win->rects.window;
     release_win_ptr( win );
 
-    if (ret) return !force_present_to_surface( &win_rect );
+    if (ret) return !force_present_to_surface( &win_rect ) && !window_keeps_surface_for_children( hwnd );
 
     return ret;
+}
+
+/* A fullscreen visible rect covers the whole raw monitor, while the window
+ * contents keep their aspect ratio (see map_window_rects_virt_to_raw). Get the
+ * raw visible rect and where the scaled contents are in it, if they differ. */
+static BOOL get_window_surface_border( HWND hwnd, const RECT *visible, UINT raw_dpi,
+                                       RECT *monitor_visible, RECT *monitor_contents )
+{
+    struct window_rects raw = { *visible, *visible, *visible };
+    RECT scaled = map_dpi_rect( *visible, get_dpi_for_window( hwnd ), raw_dpi );
+
+    raw = map_window_rects_virt_to_raw( raw, get_thread_dpi() );
+    if (EqualRect( &raw.window, &raw.visible )) return FALSE;
+
+    *monitor_visible = raw.visible;
+    OffsetRect( monitor_visible, -raw.visible.left, -raw.visible.top );
+    SetRect( monitor_contents, raw.window.left - raw.visible.left, raw.window.top - raw.visible.top,
+             raw.window.left - raw.visible.left + scaled.right - scaled.left,
+             raw.window.top - raw.visible.top + scaled.bottom - scaled.top );
+    if (!intersect_rect( monitor_contents, monitor_contents, monitor_visible )) return FALSE;
+    return !EqualRect( monitor_contents, monitor_visible );
 }
 
 static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOOL create_layered,
@@ -2127,7 +2488,8 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
     struct window_rects monitor_rects;
     UINT raw_dpi, style, ex_style;
     DWORD layered_flags;
-    RECT dummy;
+    RECT dummy, monitor_visible, monitor_contents;
+    BOOL bordered;
     HRGN shape;
 
     style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
@@ -2151,7 +2513,7 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
     else needs_surface = !!(style & WS_VISIBLE);
 
     if (!is_child) rects->visible = get_visible_rect( hwnd, shaped, style, ex_style, rects );
-    if (!get_surface_rect( &rects->visible, surface_rect )) needs_surface = FALSE;
+    if (!get_surface_rect( &rects->visible, is_child, surface_rect )) needs_surface = FALSE;
     if (!get_default_window_surface( hwnd, surface_rect, &new_surface )) return NULL;
 
     is_layered = new_surface && new_surface->alpha_mask;
@@ -2167,14 +2529,21 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
     if (IsRectEmpty( surface_rect )) needs_surface = FALSE;
     else if (create_layered || is_layered) needs_surface = TRUE;
 
-    if (needs_surface && !is_layered && !create_layered && window_clip_client_surfaces( hwnd )
+    /* At the present time, winewayland requires a toplevel surfaces for its client surfaces */
+    if (needs_surface && !is_layered && !create_layered && window_clip_client_surfaces( hwnd ) && user_driver->dc_funcs.pPutImage
         && !(!create_opaque && NtUserGetLayeredWindowAttributes( hwnd, NULL, NULL, &layered_flags ) && layered_flags & LWA_COLORKEY))
     {
         if (new_surface) window_surface_release( new_surface );
         new_surface = NULL;
     }
     else if (needs_surface)
-        create_window_surface( hwnd, create_layered, surface_rect, raw_dpi, &new_surface );
+    {
+        bordered = !is_child && get_window_surface_border( hwnd, &rects->visible, raw_dpi,
+                                                           &monitor_visible, &monitor_contents );
+        create_window_surface( hwnd, create_layered, surface_rect, raw_dpi,
+                               bordered ? &monitor_visible : NULL, bordered ? &monitor_contents : NULL,
+                               &new_surface );
+    }
     else if (new_surface && new_surface != &dummy_surface)
     {
         window_surface_release( new_surface );
@@ -2283,12 +2652,14 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
         if (new_surface) req->paint_flags |= SET_WINPOS_PAINT_SURFACE;
         if (is_layered) req->paint_flags |= SET_WINPOS_LAYERED_WINDOW;
         else if (win->clip_clients) req->paint_flags |= SET_WINPOS_PIXEL_FORMAT;
+        if (win->clip_from_parent) req->paint_flags |= SET_WINPOS_CLIP_CLIENT;
 
         if ((ret = !wine_server_call( req )))
         {
             win->dwStyle      = reply->new_style;
             win->dwExStyle    = reply->new_ex_style;
             win->rects        = *new_rects;
+            update_frameless_window( hwnd, win );
             if ((win->surface = new_surface)) window_surface_add_ref( win->surface );
             surface_win       = wine_server_ptr_handle( reply->surface_win );
             if (get_window_long( win->parent, GWL_EXSTYLE ) & WS_EX_LAYOUTRTL)
@@ -2309,7 +2680,6 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
 
     if (ret)
     {
-        update_surface_region( surface_win );
         if (((swp_flags & SWP_AGG_NOPOSCHANGE) != SWP_AGG_NOPOSCHANGE) ||
             (swp_flags & (SWP_HIDEWINDOW | SWP_SHOWWINDOW | SWP_STATECHANGED | SWP_FRAMECHANGED)))
             invalidate_dce( win, &old_rects.window );
@@ -2338,12 +2708,17 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
             if (is_fullscreen( &monitor_info, &new_rects->window )) swp_flags &= ~WINE_SWP_RESIZABLE;
             monitor_rects = map_window_rects_virt_to_raw( *new_rects, dpi );
         }
+
+        if (!is_child && sni_should_layer_context_menu( hwnd, win->dwStyle, win->dwExStyle,
+                                                        &new_rects->window, !!(swp_flags & WINE_SWP_FULLSCREEN) ))
+            swp_flags |= WINE_SWP_TRAY_MENU;
     }
 
     release_win_ptr( win );
 
     if (ret)
     {
+        update_surface_region( surface_win );
         TRACE( "win %p surface %p -> %p\n", hwnd, old_surface, new_surface );
         register_window_surface( old_surface, new_surface );
         if (old_surface)
@@ -2402,8 +2777,22 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
 
         owner_hint = NtUserGetWindowRelative(hwnd, GW_OWNER);
         /* fallback to any window that is right below our top left corner */
-        if (!owner_hint) owner_hint = NtUserWindowFromPoint(new_rects->window.left - 1, new_rects->window.top - 1);
+        if (!owner_hint) owner_hint = NtUserWindowFromPoint(new_rects->window.left - 1, new_rects->window.top);
         if (owner_hint) owner_hint = NtUserGetAncestor(owner_hint, GA_ROOT);
+        /* GA_ROOT of desktop window is null */
+        if (!owner_hint)
+        {
+            owner_hint = NtUserWindowFromPoint(new_rects->window.left, new_rects->window.top - 1);
+            owner_hint = NtUserGetAncestor(owner_hint, GA_ROOT);
+        }
+        if (!owner_hint || owner_hint == hwnd || owner_hint == NtUserGetDesktopWindow())
+        {
+            POINT pt = { new_rects->window.left, new_rects->window.top };
+
+            if (new_rects->window.right - new_rects->window.left > 1) pt.x++;
+            if (new_rects->window.bottom - new_rects->window.top > 1) pt.y++;
+            owner_hint = window_from_point_excluding_root( hwnd, pt );
+        }
 
         user_driver->pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, &monitor_rects,
                                         get_driver_window_surface( new_surface, raw_dpi ) );
@@ -2443,7 +2832,7 @@ static BOOL expose_window_surface( HWND hwnd, UINT flags, const RECT *rect, UINT
         add_bounds_rect( &surface->bounds, &exposed_rect );
     }
     window_surface_unlock( surface );
-    if (surface->alpha_mask) window_surface_flush( surface );
+    window_surface_flush( surface );
     window_surface_release( surface );
     return TRUE;
 }
@@ -2694,7 +3083,11 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
         ret = NtGdiAlphaBlend( hdc, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                                hdc_src, src_rect.left, src_rect.top, src_rect.right - src_rect.left, src_rect.bottom - src_rect.top,
                                *(DWORD *)&src_blend, 0 );
-        if (ret) add_bounds_rect( &surface->bounds, &rect );
+        if (ret)
+        {
+            window_surface_add_app_paint_rect( surface, &rect );
+            add_bounds_rect( &surface->bounds, &rect );
+        }
 
         NtGdiDeleteObjectApp( hdc );
         window_surface_unlock( surface );
@@ -2751,6 +3144,51 @@ static HWND *list_children_from_point( HWND hwnd, POINT pt, UINT dpi )
     return NULL;
 }
 
+static HWND first_window_from_point( HWND hwnd, POINT pt, UINT dpi, DWORD *style )
+{
+    HWND ret = 0;
+
+    SERVER_START_REQ( get_window_from_point )
+    {
+        req->parent = wine_server_user_handle( hwnd );
+        req->x = pt.x;
+        req->y = pt.y;
+        req->dpi = dpi;
+        if (!wine_server_call( req ))
+        {
+            ret = wine_server_ptr_handle( reply->handle );
+            *style = reply->style;
+        }
+    }
+    SERVER_END_REQ;
+
+    return ret;
+}
+
+static HWND window_from_point_excluding_root( HWND hwnd, POINT pt )
+{
+    HWND hwnd_root = NtUserGetAncestor( hwnd, GA_ROOT );
+    HWND desktop = NtUserGetDesktopWindow();
+    UINT dpi, raw_dpi;
+    HWND *list, ret = 0;
+    int i;
+
+    if (!(dpi = get_thread_dpi())) dpi = get_win_monitor_dpi( desktop, &raw_dpi );
+    if (!(list = list_children_from_point( desktop, pt, dpi ))) return 0;
+
+    for (i = 0; list[i]; i++)
+    {
+        HWND root = NtUserGetAncestor( list[i], GA_ROOT );
+
+        if (!root || root == desktop || root == hwnd_root) continue;
+        ret = root;
+        break;
+    }
+
+    free( list );
+    return ret;
+}
+
 /***********************************************************************
  *           window_from_point
  *
@@ -2767,6 +3205,16 @@ HWND window_from_point( HWND hwnd, POINT pt, INT *hittest, BOOL send_nchittest )
     if (!(dpi = get_thread_dpi())) dpi = get_win_monitor_dpi( hwnd, &raw_dpi );
 
     *hittest = HTNOWHERE;
+
+    if (!send_nchittest)
+    {
+        DWORD style;
+
+        if (!(ret = first_window_from_point( hwnd, pt, dpi, &style ))) return 0;
+        *hittest = (style & WS_DISABLED) ? HTERROR : HTCLIENT;
+        TRACE( "scope %p (%d,%d) returning %p\n", hwnd, pt.x, pt.y, ret );
+        return ret;
+    }
 
     if (!(list = list_children_from_point( hwnd, pt, dpi ))) return 0;
 
@@ -3006,28 +3454,31 @@ BOOL get_window_placement( HWND hwnd, WINDOWPLACEMENT *placement )
     }
     if (win == WND_OTHER_PROCESS)
     {
-        RECT normal_position;
-        DWORD style;
+        BOOL ret = FALSE;
 
-        if (!get_window_rect( hwnd, &normal_position, get_thread_dpi() ))
-            return FALSE;
-
-        FIXME("not fully supported on other process window %p.\n", hwnd);
-
-        placement->length  = sizeof(*placement);
-        style = get_window_long( hwnd, GWL_STYLE );
-        if (style & WS_MINIMIZE)
-            placement->showCmd = SW_SHOWMINIMIZED;
-        else
-            placement->showCmd = (style & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
-        /* provide some dummy information */
-        placement->flags = 0;
-        placement->ptMinPosition.x = -1;
-        placement->ptMinPosition.y = -1;
-        placement->ptMaxPosition.x = -1;
-        placement->ptMaxPosition.y = -1;
-        placement->rcNormalPosition = normal_position;
-        return TRUE;
+        SERVER_START_REQ( get_window_rectangles )
+        {
+            req->handle = wine_server_user_handle( hwnd );
+            req->relative = COORDS_SCREEN;
+            req->dpi = get_thread_dpi();
+            if ((ret = !wine_server_call_err( req )))
+            {
+                placement->length  = sizeof(*placement);
+                if (reply->style & WS_MINIMIZE)
+                    placement->showCmd = SW_SHOWMINIMIZED;
+                else
+                    placement->showCmd = (reply->style & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+                /* provide some dummy information */
+                placement->flags = 0;
+                placement->ptMinPosition.x = -1;
+                placement->ptMinPosition.y = -1;
+                placement->ptMaxPosition.x = -1;
+                placement->ptMaxPosition.y = -1;
+                placement->rcNormalPosition = wine_server_get_rect( reply->window );
+            }
+        }
+        SERVER_END_REQ;
+        return ret;
     }
 
     /* update the placement according to the current style */
@@ -3857,8 +4308,11 @@ static BOOL fixup_swp_flags( WINDOWPOS *winpos, const RECT *old_window_rect, int
     if (winpos->cy < 0) winpos->cy = 0;
     else if (winpos->cy > 32767) winpos->cy = 32767;
 
-    parent = NtUserGetAncestor( winpos->hwnd, GA_PARENT );
-    if (!is_window_visible( parent )) winpos->flags |= SWP_NOREDRAW;
+    if (win->dwStyle & WS_CHILD)
+    {
+        parent = NtUserGetAncestor( winpos->hwnd, GA_PARENT );
+        if (!is_window_visible( parent )) winpos->flags |= SWP_NOREDRAW;
+    }
 
     if (win->dwStyle & WS_VISIBLE) winpos->flags &= ~SWP_SHOWWINDOW;
     else
@@ -4080,6 +4534,8 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
     }
     if (surface) window_surface_release( surface );
 
+    if (winpos->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) update_present_parent_state( winpos->hwnd );
+
     if (winpos->flags & SWP_HIDEWINDOW)
     {
         NtUserNotifyWinEvent( EVENT_OBJECT_HIDE, winpos->hwnd, 0, 0 );
@@ -4100,7 +4556,10 @@ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
         if ((style & (WS_CHILD | WS_POPUP)) == WS_CHILD)
             send_message( winpos->hwnd, WM_CHILDACTIVATE, 0, 0 );
         else if (!(style & WS_MINIMIZE))
+        {
+            TRACE_(focus)( "SetWindowPos %p flags %#x activates it\n", winpos->hwnd, winpos->flags );
             set_foreground_window( winpos->hwnd, FALSE, FALSE );
+        }
     }
 
     if(!(orig_flags & SWP_DEFERERASE))
@@ -4444,6 +4903,7 @@ static void activate_other_window( HWND hwnd )
  done:
     fg = NtUserGetForegroundWindow();
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
+    TRACE_(focus)( "activating other window %p instead of %p, foreground %p\n", hwnd_to, hwnd, fg );
     if (!fg || hwnd == fg)
     {
         if (set_foreground_window( hwnd_to, FALSE, FALSE )) return;
@@ -4464,6 +4924,17 @@ static void send_parent_notify( HWND hwnd, UINT msg )
             send_message( parent, WM_PARENTNOTIFY,
                           MAKEWPARAM( msg, get_window_long( hwnd, GWLP_ID )), (LPARAM)hwnd );
     }
+}
+
+static void apply_driver_max_track_size( HWND hwnd, MINMAXINFO *minmax )
+{
+    SIZE max_track;
+
+    if (!user_driver->pGetWindowMaxTrackSize( hwnd, &max_track )) return;
+    if (max_track.cx > 0)
+        minmax->ptMaxTrackSize.x = min( minmax->ptMaxTrackSize.x, max_track.cx );
+    if (max_track.cy > 0)
+        minmax->ptMaxTrackSize.y = min( minmax->ptMaxTrackSize.y, max_track.cy );
 }
 
 /*******************************************************************
@@ -4544,6 +5015,8 @@ MINMAXINFO get_min_max_info( HWND hwnd )
             minmax.ptMaxPosition.y = rc_max.top - yinc;
         }
     }
+
+    apply_driver_max_track_size( hwnd, &minmax );
 
     TRACE( "%d %d / %d %d / %d %d / %d %d\n",
            minmax.ptMaxSize.x, minmax.ptMaxSize.y,
@@ -4874,6 +5347,15 @@ void update_window_state( HWND hwnd )
     set_thread_dpi_awareness_context( context );
 }
 
+/* whether a window is one of the message-only windows, which are no part of the desktop */
+static BOOL is_message_only_window( HWND hwnd )
+{
+    HWND message_parent = get_hwnd_message_parent();
+
+    while ((hwnd = NtUserGetAncestor( hwnd, GA_PARENT ))) if (hwnd == message_parent) return TRUE;
+    return FALSE;
+}
+
 /***********************************************************************
  *              show_window
  *
@@ -5008,8 +5490,13 @@ static BOOL show_window( HWND hwnd, INT cmd )
     }
     swp = new_swp;
 
-    parent = NtUserGetAncestor( hwnd, GA_PARENT );
-    if (parent && !is_window_visible( parent ) && !(swp & SWP_STATECHANGED))
+    /* A window without WS_CHILD gets its window position messages under an
+     * invisible parent too. A message-only window is not one of these: it has no
+     * place on the desktop, and positioning it would make it the foreground
+     * window (the main window of The Finals loses the foreground to one). */
+    if (((style & WS_CHILD) || is_message_only_window( hwnd )) &&
+        (parent = NtUserGetAncestor( hwnd, GA_PARENT )) &&
+        !is_window_visible( parent ) && !(swp & SWP_STATECHANGED))
     {
         /* if parent is not visible simply toggle WS_VISIBLE and return */
         if (show_flag) set_window_style_bits( hwnd, WS_VISIBLE, 0 );
@@ -5381,6 +5868,7 @@ static void free_window_handle( HWND hwnd )
             set_user_handle_ptr( hwnd, NULL );
         }
         SERVER_END_REQ;
+        list_remove( &win->entry );
         user_unlock();
         free( win->pScroll );
         free( win->text );
@@ -5401,6 +5889,7 @@ LRESULT destroy_window( HWND hwnd )
 
     TRACE( "%p\n", hwnd );
 
+    sni_cleanup_icons( hwnd );
     unregister_imm_window( hwnd );
 
     /* free child windows */
@@ -5551,55 +6040,61 @@ BOOL WINAPI NtUserDestroyWindow( HWND hwnd )
     return user_destroy_window( hwnd, TRUE );
 }
 
+/* Detach the local object before releasing resources outside the USER lock. */
+static void detach_window_object( WND *win, struct list *windows, struct list *drawables )
+{
+    WORD index = USER_HANDLE_TO_INDEX( win->handle );
+
+    free_dce( win->dce, win->handle, drawables );
+    InterlockedCompareExchangePointer( &client_objects[index], NULL, win );
+    list_remove( &win->entry );
+    list_add_head( windows, &win->entry );
+}
+
+static void destroy_window_objects( struct list *windows, struct list *drawables )
+{
+    WND *win, *next;
+
+    release_opengl_drawables( drawables );
+    LIST_FOR_EACH_ENTRY_SAFE( win, next, windows, WND, entry )
+    {
+        TRACE( "destroying %p\n", win->handle );
+
+        list_remove( &win->entry );
+        detach_client_surfaces( win->handle );
+        user_driver->pDestroyWindow( win->handle );
+        if (win->current_drawable) opengl_drawable_release( win->current_drawable );
+        if (win->unused_drawable) opengl_drawable_release( win->unused_drawable );
+
+        if ((win->dwStyle & (WS_CHILD | WS_POPUP)) != WS_CHILD)
+            NtUserDestroyMenu( (HMENU)win->wIDmenu );
+        NtUserDestroyMenu( win->hSysMenu );
+        if (win->surface)
+        {
+            register_window_surface( win->surface, NULL );
+            window_surface_release( win->surface );
+        }
+        free( win->pScroll );
+        free( win->text );
+        free( win );
+    }
+}
+
 /*****************************************************************************
  *           destroy_thread_windows
  *
- * Destroy all window owned by the current thread.
+ * Destroy all windows owned by the current thread.
  */
 void destroy_thread_windows(void)
 {
-    struct destroy_entry
-    {
-        HWND handle;
-        HMENU menu;
-        HMENU sys_menu;
-        struct opengl_drawable *current_drawable;
-        struct opengl_drawable *unused_drawable;
-        struct window_surface *surface;
-        struct destroy_entry *next;
-    } *entry, *free_list = NULL;
-    struct list drawables = LIST_INIT(drawables);
+    struct list windows = LIST_INIT(windows), drawables = LIST_INIT(drawables);
     HANDLE handle = 0;
     WND *win;
 
-    /* recycle WND structs as destroy_entry structs */
-    C_ASSERT( sizeof(struct destroy_entry) <= sizeof(WND) );
-
     user_lock();
     while ((win = next_thread_user_object( GetCurrentThreadId(), &handle, NTUSER_OBJ_WINDOW )))
-    {
-        BOOL is_child = (win->dwStyle & (WS_CHILD | WS_POPUP)) == WS_CHILD;
-        struct destroy_entry tmp = {0};
-
-        free_dce( win->dce, win->handle, &drawables );
-        set_user_handle_ptr( handle, NULL );
-        free( win->pScroll );
-        free( win->text );
-
-        /* recycle the WND struct as a destroy_entry struct */
-        entry = (struct destroy_entry *)win;
-        tmp.handle = win->handle;
-        if (!is_child) tmp.menu = (HMENU)win->wIDmenu;
-        tmp.sys_menu = win->hSysMenu;
-        tmp.current_drawable = win->current_drawable;
-        tmp.unused_drawable = win->unused_drawable;
-        tmp.surface = win->surface;
-        *entry = tmp;
-
-        entry->next = free_list;
-        free_list = entry;
-    }
-    if (free_list)
+        detach_window_object( win, &windows, &drawables );
+    if (!list_empty( &windows ))
     {
         SERVER_START_REQ( destroy_window )
         {
@@ -5610,27 +6105,31 @@ void destroy_thread_windows(void)
     }
     user_unlock();
 
-    release_opengl_drawables( &drawables );
+    destroy_window_objects( &windows, &drawables );
+}
 
-    while ((entry = free_list))
+void destroy_abandoned_window( HWND hwnd )
+{
+    struct list windows = LIST_INIT(windows), drawables = LIST_INIT(drawables);
+    WND *win;
+
+    user_lock();
+    /* Server handles may already be reused; only take the exact old local
+     * object. Multiple GUI threads can receive the same notification. */
+    if (!is_window( hwnd ))
     {
-        free_list = entry->next;
-        TRACE( "destroying %p\n", entry );
-
-        detach_client_surfaces( entry->handle );
-        user_driver->pDestroyWindow( entry->handle );
-        if (entry->current_drawable) opengl_drawable_release( entry->current_drawable );
-        if (entry->unused_drawable) opengl_drawable_release( entry->unused_drawable );
-
-        NtUserDestroyMenu( entry->menu );
-        NtUserDestroyMenu( entry->sys_menu );
-        if (entry->surface)
+        LIST_FOR_EACH_ENTRY( win, &window_objects, WND, entry )
         {
-            register_window_surface( entry->surface, NULL );
-            window_surface_release( entry->surface );
+            if (win->handle != hwnd) continue;
+            detach_window_object( win, &windows, &drawables );
+            break;
         }
-        free( entry );
     }
+    user_unlock();
+
+    /* The thread's DLLs may already have been unloaded. No window procedure
+     * or DLL_THREAD_DETACH callback may be invoked here. */
+    destroy_window_objects( &windows, &drawables );
 }
 
 /***********************************************************************
@@ -5714,6 +6213,7 @@ static WND *create_window_handle( HWND parent, HWND owner, UNICODE_STRING *name,
     win->winproc    = get_class_winproc( class );
     win->hInstance  = instance;
     win->cbWndExtra = extra_bytes;
+    list_add_tail( &window_objects, &win->entry );
     set_user_handle_ptr( handle, win );
     if (is_winproc_unicode( win->winproc, !ansi )) win->flags |= WIN_ISUNICODE;
     return win;
@@ -6217,6 +6717,45 @@ static BOOL set_dialog_info( HWND hwnd, void *info )
     return TRUE;
 }
 
+static BOOL send_sizing_message( HWND hwnd, UINT edge, RECT *raw_rect )
+{
+    RECT old_rect, rect, proposed;
+    DWORD style = get_window_long( hwnd, GWL_STYLE );
+    UINT context, dpi;
+    BOOL width_changed, height_changed;
+
+    if (!(style & WS_THICKFRAME) || (style & (WS_MINIMIZE | WS_MAXIMIZE | WS_CHILD))) return FALSE;
+    if (edge > WMSZ_BOTTOMRIGHT || IsRectEmpty( raw_rect ) || !get_window_rect( hwnd, &old_rect, -1 ))
+        return FALSE;
+
+    width_changed = raw_rect->right - raw_rect->left != old_rect.right - old_rect.left;
+    height_changed = raw_rect->bottom - raw_rect->top != old_rect.bottom - old_rect.top;
+    if (!width_changed && !height_changed) return FALSE;
+
+    if (!edge)
+    {
+        if (width_changed)
+            edge = raw_rect->left != old_rect.left && raw_rect->right == old_rect.right ? WMSZ_LEFT : WMSZ_RIGHT;
+        if (height_changed)
+        {
+            BOOL top = raw_rect->top != old_rect.top && raw_rect->bottom == old_rect.bottom;
+            if (edge == WMSZ_LEFT) edge = top ? WMSZ_TOPLEFT : WMSZ_BOTTOMLEFT;
+            else if (edge == WMSZ_RIGHT) edge = top ? WMSZ_TOPRIGHT : WMSZ_BOTTOMRIGHT;
+            else edge = top ? WMSZ_TOP : WMSZ_BOTTOM;
+        }
+    }
+
+    context = set_thread_dpi_awareness_context( get_window_dpi_awareness_context( hwnd ));
+    dpi = get_thread_dpi();
+    proposed = rect = map_rect_raw_to_virt( *raw_rect, dpi );
+    send_message( hwnd, WM_SIZING, edge, (LPARAM)&rect );
+    /* Preserve exact host coordinates when the application did not adjust them. */
+    if (!EqualRect( &rect, &proposed ) && !IsRectEmpty( &rect ))
+        *raw_rect = map_rect_virt_to_raw( rect, dpi );
+    set_thread_dpi_awareness_context( context );
+    return TRUE;
+}
+
 static BOOL set_raw_window_pos( HWND hwnd, RECT rect, UINT flags, BOOL internal )
 {
     TRACE( "hwnd %p, rect %s, flags %#x, internal %u\n", hwnd, wine_dbgstr_rect(&rect), flags, internal );
@@ -6257,6 +6796,7 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
         return 0;
 
     case NtUserCallHwnd_SetForegroundWindowInternal:
+        TRACE_(focus)( "internal SetForegroundWindow %p, foreground %p\n", hwnd, NtUserGetForegroundWindow() );
         return set_foreground_window( hwnd, FALSE, TRUE );
 
     case NtUserCallHwnd_GetDpiForWindow:
@@ -6308,6 +6848,9 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
 
     case NtUserIsCurrentThreadWindow:
         return HandleToUlong( is_current_thread_window( hwnd ));
+
+    case NtUserCallHwnd_KeepsSurfaceForChildren:
+        return window_keeps_surface_for_children( hwnd );
 
     default:
         FIXME( "invalid code %u\n", code );
@@ -6438,6 +6981,12 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
     {
         struct set_raw_window_pos_params *params = (void *)param;
         return set_raw_window_pos( hwnd, params->rect, params->flags, params->internal );
+    }
+
+    case NtUserCallHwndParam_SendSizingMessage:
+    {
+        struct send_sizing_message_params *params = (void *)param;
+        return send_sizing_message( hwnd, params->edge, params->rect );
     }
 
     default:

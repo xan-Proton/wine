@@ -367,6 +367,9 @@ struct x11drv_escape_get_drawable
 };
 
 extern BOOL needs_offscreen_rendering( HWND hwnd );
+extern BOOL layered_overlay_shape_enabled(void);
+extern BOOL layered_overlay_alpha_enabled(void);
+extern BOOL layered_overlay_input_shape_enabled(void);
 extern void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int mode );
 extern Drawable get_dc_drawable( HDC hdc, RECT *rect );
 extern HRGN get_dc_monitor_region( HWND hwnd, HDC hdc );
@@ -409,6 +412,7 @@ struct x11drv_thread_data
     XIM      xim;                  /* input method */
     HWND     last_xic_hwnd;        /* last xic window */
     XFontSet font_set;             /* international text drawing font set */
+    KeySym   dead_key;             /* dead key waiting for the next key, with windows_dead_keys */
     Window   selection_wnd;        /* window used for selection interactions */
     unsigned long warp_serial;     /* serial number of last pointer warp request */
     Window   clip_window;          /* window used for cursor clipping */
@@ -431,6 +435,9 @@ struct x11drv_thread_data
     unsigned long net_active_window_serial;   /* serial of last pending _NET_ACTIVE_WINDOW request */
 
     UINT ignore_focus_hack : 1;
+    UINT steam_overlay_unclipped : 1; /* clipping released while the Steam overlay is open */
+    UINT clip_regrab : 1;        /* a window moved while clipping, grab again */
+    UINT clip_ungrab : 1;        /* release existing pointer grab before re-grabbing */
 };
 
 extern struct x11drv_thread_data *x11drv_init_thread_data(void);
@@ -473,9 +480,14 @@ extern BOOL usexrandr;
 extern BOOL usexvidmode;
 extern BOOL use_egl;
 extern BOOL use_take_focus;
+extern BOOL use_take_focus_configured;
+extern BOOL x11drv_use_take_focus(void);
 extern BOOL use_primary_selection;
 extern BOOL use_system_cursors;
 extern BOOL grab_fullscreen;
+extern int keyboard_layout;
+extern BOOL keyboard_scancode_detect;
+extern BOOL windows_dead_keys;
 extern BOOL usexcomposite;
 extern BOOL use_xfixes;
 extern BOOL managed_mode;
@@ -488,6 +500,9 @@ extern int xfixes_event_base;
 extern char *process_name;
 extern Display *clipboard_display;
 extern HANDLE steam_overlay_event;
+extern BOOL steam_overlay_is_open(void);
+extern BOOL present_window_has_visible_children( HWND hwnd );
+extern void update_steam_overlay_state(void);
 
 /* atoms */
 
@@ -540,6 +555,7 @@ enum x11drv_atoms
     XATOM__NET_WM_STATE_BELOW,
     XATOM__NET_WM_STATE_DEMANDS_ATTENTION,
     XATOM__NET_WM_STATE_FULLSCREEN,
+    XATOM__NET_WM_STATE_HIDDEN,
     XATOM__NET_WM_STATE_MAXIMIZED_HORZ,
     XATOM__NET_WM_STATE_MAXIMIZED_VERT,
     XATOM__NET_WM_STATE_SKIP_PAGER,
@@ -592,6 +608,7 @@ enum x11drv_atoms
     XATOM_text_uri_list,
     XATOM_GAMESCOPE_XALIA_OVERLAY,
     XATOM_GAMESCOPE_DISPLAY_EDID_PATH,
+    XATOM_GAMESCOPE_HDR_OUTPUT_FEEDBACK,
     NB_XATOMS
 };
 
@@ -706,6 +723,7 @@ struct x11drv_win_data
     unsigned long *icon_bits;
     unsigned int   icon_size;
     Time           user_time;
+    UINT           resize_edge; /* WMSZ_* during a Wine-initiated native resize */
 
     struct window_state desired_state; /* window state tracking the desired / win32 state */
     struct window_state pending_state; /* window state tracking the pending / requested state */
@@ -752,7 +770,8 @@ extern void window_set_user_time( struct x11drv_win_data *data, Time time, BOOL 
 extern UINT get_window_net_wm_state( Display *display, Window window );
 extern void get_window_monitors( Display *display, Window window, long *indices );
 extern void make_window_embedded( struct x11drv_win_data *data );
-extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *visual, Colormap colormap );
+extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *visual, Colormap colormap,
+                                    const POINT *pos );
 extern void detach_client_window( struct x11drv_win_data *data, Window client_window );
 extern void attach_client_window( struct x11drv_win_data *data, Window client_window );
 extern void destroy_client_window( HWND hwnd, Window client_window );
@@ -799,6 +818,11 @@ extern BOOL xinerama_get_fullscreen_monitors( const RECT *rect, unsigned long *g
 extern void xinerama_init( unsigned int width, unsigned int height );
 extern void init_recursive_mutex( pthread_mutex_t *mutex );
 extern void init_icm_profile(void);
+
+/* keyboard.c */
+
+extern int x11drv_find_keyboard_layout( const WCHAR *layout );
+extern WCHAR *x11drv_get_keyboard_layout_list( DWORD *size );
 
 #define DEPTH_COUNT 3
 extern const unsigned int *depths;

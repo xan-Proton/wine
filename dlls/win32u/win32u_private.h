@@ -38,6 +38,8 @@ extern void release_clipboard_owner( HWND hwnd );
 
 /* cursoricon.c */
 extern BOOL process_wine_setcursor( HWND hwnd, HWND window, HCURSOR handle );
+extern W32KAPI void __wine_reapply_driver_cursor(void);
+extern W32KAPI void __wine_suppress_driver_cursor(BOOL suppress);
 extern HICON alloc_cursoricon_handle( BOOL is_icon );
 extern ULONG_PTR get_icon_param( HICON handle );
 extern ULONG_PTR set_icon_param( HICON handle, const struct free_icon_params *params );
@@ -45,6 +47,7 @@ extern ULONG_PTR set_icon_param( HICON handle, const struct free_icon_params *pa
 /* dce.c */
 extern struct window_surface dummy_surface;
 extern void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_rect, UINT monitor_dpi,
+                                   const RECT *monitor_visible, const RECT *monitor_contents,
                                    struct window_surface **window_surface );
 extern struct window_surface *get_driver_window_surface( struct window_surface *surface, UINT monitor_dpi );
 extern void erase_now( HWND hwnd, UINT rdw_flags );
@@ -57,6 +60,7 @@ extern void register_window_surface( struct window_surface *old,
 extern void *window_surface_get_color( struct window_surface *surface, BITMAPINFO *info );
 
 extern int force_present_to_surface( const RECT *win_rect );
+extern BOOL window_keeps_surface_for_children( HWND hwnd );
 
 /* defwnd.c */
 extern BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_style, UINT dpi );
@@ -106,7 +110,7 @@ extern void update_mouse_tracking_info( HWND hwnd );
 extern void update_current_mouse_window( HWND hwnd, INT hittest, POINT pos );
 extern BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset );
 extern BOOL clip_fullscreen_window( HWND hwnd, BOOL reset );
-extern USHORT map_scan_to_kbd_vkey( USHORT scan, HKL layout );
+extern USHORT map_scan_to_kbd_vkey( USHORT scan, HKL layout, UINT *mapped );
 void update_mouse_state_from_pointer( HWND hwnd, UINT msg, unsigned int pointer_id );
 extern BOOL register_touch_window( HWND hwnd, UINT flags );
 extern BOOL unregister_touch_window( HWND hwnd );
@@ -185,6 +189,7 @@ extern HRGN map_dpi_region( HRGN region, UINT dpi_from, UINT dpi_to );
 extern struct window_rects map_dpi_window_rects( struct window_rects rects, UINT dpi_from, UINT dpi_to );
 extern RECT map_rect_raw_to_virt( RECT rect, UINT dpi_to );
 extern RECT map_rect_virt_to_raw( RECT rect, UINT dpi_from );
+extern POINT map_point_raw_to_virt( POINT pt, UINT dpi_to );
 extern struct window_rects map_window_rects_virt_to_raw( struct window_rects rects, UINT dpi_from );
 extern POINT point_phys_to_win_dpi( HWND hwnd, POINT pt );
 extern POINT point_thread_to_win_dpi( HWND hwnd, POINT pt );
@@ -192,6 +197,7 @@ extern RECT rect_thread_to_win_dpi( HWND hwnd, RECT rect );
 extern HMONITOR monitor_from_window( HWND hwnd, UINT flags, UINT dpi );
 extern MONITORINFO monitor_info_from_rect( RECT rect, UINT dpi );
 extern MONITORINFO monitor_info_from_window( HWND hwnd, UINT flags );
+extern BOOL get_raw_monitor_rect( const RECT *raw_rect, RECT *monitor_rect );
 extern UINT monitor_dpi_from_rect( RECT rect, UINT dpi, UINT *raw_dpi );
 extern BOOL update_display_cache( BOOL force );
 extern void reset_monitor_update_serial(void);
@@ -203,6 +209,7 @@ extern BOOL get_gpu_info_from_uuid( const GUID *uuid, LUID *luid, UINT32 *node_m
 extern BOOL get_float_gamma_ramp( float *ramp, LONG *serial );
 extern BOOL get_global_gamma_ramp( void *data );
 extern BOOL set_global_gamma_ramp( void *data );
+extern BOOL fs_hack_is_fsr(BOOL *lite, float *sharpness);
 
 extern void fixup_device_id( const struct pci_id **pci_id );
 
@@ -225,7 +232,31 @@ extern NTSTATUS d3dkmt_destroy_mutex( D3DKMT_HANDLE local );
 extern HANDLE open_shared_resource_from_name( const WCHAR *name );
 extern HANDLE open_shared_semaphore_from_name( const WCHAR *name );
 
+enum d3dkmt_resource_desc_type
+{
+    D3DKMT_RESOURCE_DESC_UNKNOWN,
+    D3DKMT_RESOURCE_DESC_TEXTURE_2D,
+};
+
+struct d3dkmt_resource_desc
+{
+    enum d3dkmt_resource_desc_type type;
+    UINT width;
+    UINT height;
+    UINT format;
+    UINT mip_levels;
+    UINT array_size;
+    UINT sample_count;
+    UINT sample_quality;
+    BOOL keyed_mutex;
+    BOOL nt_shared;
+};
+
 extern D3DKMT_HANDLE d3dkmt_create_resource( int fd, D3DKMT_HANDLE *global );
+extern D3DKMT_HANDLE d3dkmt_open_resource_with_desc( D3DKMT_HANDLE global, HANDLE shared,
+        D3DKMT_HANDLE *mutex_local, D3DKMT_HANDLE *sync_local, struct d3dkmt_resource_desc *desc );
+extern D3DKMT_HANDLE d3dkmt_open_shared_resource_with_desc( HANDLE shared, D3DKMT_HANDLE *mutex_local,
+        D3DKMT_HANDLE *sync_local, struct d3dkmt_resource_desc *desc );
 extern D3DKMT_HANDLE d3dkmt_open_resource( D3DKMT_HANDLE global, HANDLE shared, D3DKMT_HANDLE *mutex_local, D3DKMT_HANDLE *sync_local );
 extern NTSTATUS d3dkmt_destroy_resource( D3DKMT_HANDLE local );
 
@@ -236,6 +267,7 @@ extern NTSTATUS d3dkmt_destroy_sync( D3DKMT_HANDLE local );
 /* opengl.c */
 
 extern BOOL get_opengl_gpus( struct list *gpus );
+extern void opengl_flush_front_buffer(void);
 
 /* winstation.c */
 
@@ -275,6 +307,7 @@ extern BOOL is_service_process(void);
 struct tagWND;
 extern BOOL client_to_screen( HWND hwnd, POINT *pt );
 extern void destroy_thread_windows(void);
+extern void destroy_abandoned_window( HWND hwnd );
 extern LRESULT destroy_window( HWND hwnd );
 extern BOOL get_client_rect( HWND hwnd, RECT *rect, UINT dpi );
 extern BOOL get_present_rect( HWND hwnd, RECT *rect, UINT dpi );
@@ -297,6 +330,7 @@ extern BOOL is_window_unicode( HWND hwnd );
 extern BOOL is_window_visible( HWND hwnd );
 extern BOOL is_zoomed( HWND hwnd );
 extern BOOL set_window_pixel_format( HWND hwnd, int format, BOOL internal );
+extern BOOL set_window_surface_clip( HWND hwnd, BOOL enable );
 extern int get_window_pixel_format( HWND hwnd );
 extern DWORD get_window_long( HWND hwnd, INT offset );
 extern ULONG_PTR get_window_long_ptr( HWND hwnd, INT offset, BOOL ansi );

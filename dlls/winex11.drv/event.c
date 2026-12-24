@@ -336,6 +336,18 @@ static void wait_grab_pointer( Display *display )
                          None, None, CurrentTime ) != GrabSuccess)
     {
         LARGE_INTEGER timeout = {.QuadPart = -10 * (ULONGLONG)10000};
+
+        /* The grab can be held by another thread of this process which is
+         * waiting for us to process a sent message, in which case it will
+         * never be released. Stop waiting so that the message can be
+         * processed. Nested driver events are not processed while we are
+         * handling an event, so checking the queue doesn't recurse here. */
+        if (HIWORD( NtUserGetQueueStatus( QS_SENDMESSAGE ) ))
+        {
+            WARN( "sent message pending, not waiting for pointer grab\n" );
+            break;
+        }
+
         NtDelayExecution( FALSE, &timeout );
     }
 
@@ -518,6 +530,23 @@ BOOL X11DRV_ProcessEvents( DWORD mask )
 
     if (!data) return FALSE;
     if (data->current_event) mask = 0;  /* don't process nested events */
+    else
+    {
+        /* this may signal the overlay for games without the Steam API */
+        update_steam_overlay_state();
+        if (data->clip_regrab)
+        {
+            data->clip_regrab = FALSE;
+            if (data->clipping_cursor && !data->grab_hwnd)
+            {
+                TRACE( "a window moved while clipping, grabbing again\n" );
+                data->clip_ungrab = TRUE;
+                reapply_cursor_clipping();
+            }
+        }
+        if (NtWaitForSingleObject(steam_overlay_event, FALSE, &timeout) == WAIT_OBJECT_0)
+            overlay_enabled = TRUE;
+    }
 
     prev_event.type = 0;
     for (;;)
@@ -934,7 +963,7 @@ static BOOL X11DRV_FocusIn( HWND hwnd, XEvent *xev )
      * game bug. The hack was previously applied for all games in experimental_10.0. However, it
      * would cause bug 24831. So limit this hack to Need for Speed only */
     sgi = getenv( "SteamGameId" );
-    if (use_take_focus && !(X11DRV_HasWindowManager( "steamcompmgr" ) && sgi && !strcmp( sgi, "1328660" )))
+    if (x11drv_use_take_focus() && !(X11DRV_HasWindowManager( "steamcompmgr" ) && sgi && !strcmp( sgi, "1328660" )))
         return TRUE;
 
     if (!can_activate_window(hwnd))
@@ -1497,6 +1526,10 @@ static BOOL X11DRV_PropertyNotify( HWND hwnd, XEvent *xev )
     if (event->atom == x11drv_atom(_NET_SUPPORTED)) handle_net_supported_notify( event );
     if (event->atom == x11drv_atom(_NET_ACTIVE_WINDOW)) handle_net_active_window( event );
     if (event->atom == x11drv_atom(_NET_SUPPORTING_WM_CHECK)) handle_net_supporting_wm_check_notify( event );
+    if (event->atom == x11drv_atom(GAMESCOPE_HDR_OUTPUT_FEEDBACK) &&
+        event->window == DefaultRootWindow(event->display) && hwnd == NtUserGetDesktopWindow() &&
+        NtUserGetWindowThread( hwnd, NULL ) == GetCurrentThreadId())
+        NtUserCallNoParam( NtUserCallNoParam_DisplayModeChanged );
 
     return TRUE;
 }

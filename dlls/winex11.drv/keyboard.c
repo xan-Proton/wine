@@ -62,9 +62,61 @@ WINE_DECLARE_DEBUG_CHANNEL(key);
 static const unsigned int ControlMask = 1 << 2;
 
 static int min_keycode, max_keycode, keysyms_per_keycode;
-static WORD keyc2vkey[256], keyc2scan[256];
+static WORD keyc2vkey[256];
+
+/* default scancode mapping if keyboard_scancode_detect is FALSE,
+ * as most common X11 implementation use hardware scancode + 8.
+ */
+static WORD keyc2scan[256] =
+{
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007,
+    0x0008, 0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x000e, 0x000f,
+    0x0010, 0x0011, 0x0012, 0x0013, 0x0014, 0x0015, 0x0016, 0x0017,
+    0x0018, 0x0019, 0x001a, 0x001b, 0x001c, 0x001d, 0x001e, 0x001f,
+    0x0020, 0x0021, 0x0022, 0x0023, 0x0024, 0x0025, 0x0026, 0x0027,
+    0x0028, 0x0029, 0x002a, 0x002b, 0x002c, 0x002d, 0x002e, 0x002f,
+    0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0136, 0x0037,
+    0x0038, 0x0039, 0x003a, 0x003b, 0x003c, 0x003d, 0x003e, 0x003f,
+    0x0040, 0x0041, 0x0042, 0x0043, 0x0044, 0x0145, 0x0046, 0x0047,
+    0x0048, 0x0049, 0x004a, 0x004b, 0x004c, 0x004d, 0x004e, 0x004f,
+    0x0050, 0x0051, 0x0052, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057,
+    0x0058, 0x0059, 0x005a, 0x005b, 0x005c, 0x005d, 0x005e, 0x005f,
+    0x011c, 0x011d, 0x0135, 0x0063, 0x0138, 0x0065, 0x0147, 0x0148,
+    0x0149, 0x014b, 0x014d, 0x014f, 0x0150, 0x0151, 0x0152, 0x0153,
+    0x0070, 0x0000, 0x0000, 0x0000, 0x0074, 0x0075, 0x0076, 0x0045,
+    0x0078, 0x0079, 0x007a, 0x007b, 0x007c, 0x015b, 0x015c, 0x015d,
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087,
+    0x0088, 0x0089, 0x008a, 0x008b, 0x008c, 0x008d, 0x008e, 0x008f,
+    0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009a, 0x009b, 0x009c, 0x009d, 0x009e, 0x009f,
+    0x00a0, 0x00a1, 0x00a2, 0x00a3, 0x0000, 0x00a5, 0x00a6, 0x00a7,
+    0x00a8, 0x00a9, 0x00aa, 0x0000, 0x00ac, 0x00ad, 0x00ae, 0x00af,
+    0x00b0, 0x00b1, 0x00b2, 0x00b3, 0x00b4, 0x00b5, 0x00b6, 0x00b7,
+    0x00b8, 0x00b9, 0x00ba, 0x00bb, 0x00bc, 0x00bd, 0x00be, 0x00bf,
+    0x00c0, 0x00c1, 0x00c2, 0x00c3, 0x00c4, 0x00c5, 0x00c6, 0x00c7,
+    0x00c8, 0x00c9, 0x00ca, 0x00cb, 0x00cc, 0x00cd, 0x00ce, 0x00cf,
+    0x00d0, 0x00d1, 0x00d2, 0x00d3, 0x00d4, 0x00d5, 0x00d6, 0x00d7,
+    0x00d8, 0x00d9, 0x00da, 0x00db, 0x00dc, 0x00dd, 0x00de, 0x00df,
+    0x00e0, 0x00e1, 0x00e2, 0x00e3, 0x00e4, 0x00e5, 0x00e6, 0x00e7,
+    0x00e8, 0x00e9, 0x00ea, 0x00eb, 0x00ec, 0x00ed, 0x00ee, 0x00ef,
+    0x00f0, 0x00f1, 0x00f2, 0x00f3, 0x00f4, 0x00f5, 0x00f6, 0x00f7,
+};
 
 static int NumLockMask, ScrollLockMask, AltGrMask; /* mask in the XKeyEvent state */
+
+/* Layouts whose Windows versions combine more letters with some dead keys
+ * than the others (see dead_key_extras) */
+enum dead_key_layout
+{
+    DEAD_KEYS_DEFAULT,
+    DEAD_KEYS_CEDILLA,        /* US-International, Latin American */
+    DEAD_KEYS_CENTRAL_EUROPE, /* Czech, Slovak, Polish, Hungarian, Croatian, Slovenian */
+    DEAD_KEYS_UK,             /* United Kingdom, as Windows' UK Extended layout */
+};
+
+static BOOL dead_keys_ascii;                  /* ' and " are the acute and diaeresis dead characters */
+static enum dead_key_layout layout_dead_keys; /* which dead_key_extras the layout has */
 
 static pthread_mutex_t kbd_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -938,7 +990,6 @@ static const struct {
 
  {0, NULL, NULL, NULL, NULL} /* sentinel */
 };
-static unsigned kbd_layout=0; /* index into above table of layouts */
 
 /* maybe more of these scancodes should be extended? */
                 /* extended must be set for ALT_R, CTRL_R,
@@ -1093,6 +1144,47 @@ static const WORD xfree86_vendor_key_vkey[256] =
     0, 0, 0, 0, 0, 0, 0, 0                                      /* 1008FFF8 */
 };
 
+WCHAR *x11drv_get_keyboard_layout_list( DWORD *length )
+{
+    WCHAR *tmp, *layouts = calloc( 1, sizeof(WCHAR) );
+    int i;
+
+    for (i = 0, *length = 1; main_key_tab[i].comment; i++)
+    {
+        const char *name = main_key_tab[i].comment;
+        int len = strlen( name ) + 1;
+
+        if (!(tmp = realloc( layouts, (*length + len) * sizeof(WCHAR) ))) return layouts;
+        layouts = tmp;
+
+        asciiz_to_unicode( layouts + *length - 1, name );
+        layouts[*length + len - 1] = 0;
+        (*length) += len;
+    }
+
+    return layouts;
+}
+
+int x11drv_find_keyboard_layout( const WCHAR *layout )
+{
+    int i, len;
+    char *tmp;
+
+    len = lstrlenW( layout );
+    if (!(tmp = malloc( len * 3 + 1 ))) return -1;
+    ntdll_wcstoumbs( layout, len + 1, tmp, len * 3 + 1, FALSE );
+
+    for (i = 0; main_key_tab[i].comment; i++)
+    {
+        const char *name = main_key_tab[i].comment;
+        if (!strcmp( name, tmp )) break;
+    }
+    free( tmp );
+
+    if (!main_key_tab[i].comment) return -1;
+    return i;
+}
+
 /* Returns the Windows virtual key code associated with the X event <e> */
 /* kbd_section must be held */
 static WORD EVENT_event_to_vkey( XIC xic, XKeyEvent *e)
@@ -1176,7 +1268,8 @@ static void update_key_state( BYTE *keystate, BYTE key, int down )
  *
  * This handles the case where one uses Ctrl+... Alt+... or Shift+.. to switch
  * from wine to another application and back.
- * Toggle keys are handled in HandleEvent.
+ * Toggle keys are synced here as well, without generating input; changes made
+ * while the window has focus are handled in update_lock_state.
  */
 BOOL X11DRV_KeymapNotify( HWND hwnd, XEvent *event )
 {
@@ -1193,6 +1286,7 @@ BOOL X11DRV_KeymapNotify( HWND hwnd, XEvent *event )
         WORD pressed;
     } keys[256];
     struct x11drv_thread_data *thread_data = x11drv_thread_data();
+    XkbStateRec xkb_state;
 
     keymapnotify_hwnd = thread_data->keymapnotify_hwnd;
     thread_data->keymapnotify_hwnd = NULL;
@@ -1263,6 +1357,30 @@ BOOL X11DRV_KeymapNotify( HWND hwnd, XEvent *event )
     }
 
     pthread_mutex_unlock( &kbd_mutex );
+
+    /* An application gaining focus sees the current lock key toggles, as on
+     * Windows. Left out of sync, update_lock_state would send a lock key press
+     * with the next key event, which applications take for a real keystroke. */
+    if (XkbGetState( event->xany.display, XkbUseCoreKbd, &xkb_state ) == Success)
+    {
+        const struct { BYTE vkey; unsigned int mask; } locks[] =
+        {
+            { VK_CAPITAL, LockMask },
+            { VK_NUMLOCK, NumLockMask },
+            { VK_SCROLL, ScrollLockMask },
+        };
+
+        for (i = 0; i < ARRAY_SIZE(locks); i++)
+        {
+            if (!locks[i].mask) continue;
+            if (!(keystate[locks[i].vkey] & 0x01) == !(xkb_state.locked_mods & locks[i].mask)) continue;
+            TRACE( "Adjusting toggle state for vkey %#.2x. State before %#.2x\n",
+                   locks[i].vkey, keystate[locks[i].vkey] );
+            keystate[locks[i].vkey] ^= 0x01;
+            changed = TRUE;
+        }
+    }
+
     if (!changed) return FALSE;
 
     update_key_state( keystate, VK_CONTROL, (keystate[VK_LCONTROL] | keystate[VK_RCONTROL]) & 0x80 );
@@ -1340,7 +1458,7 @@ BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *xev )
     char buf[24];
     char *Str = buf;
     KeySym keysym = 0;
-    WORD vkey = 0, bScan;
+    WORD vkey = 0, scan;
     DWORD dwFlags;
     int ascii_chars;
     XIC xic = X11DRV_get_ic( hwnd );
@@ -1416,10 +1534,10 @@ BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *xev )
     vkey = EVENT_event_to_vkey(xic,event);
     /* X returns keycode 0 for composed characters */
     if (!vkey && ascii_chars) vkey = VK_NONAME;
-    bScan = keyc2scan[event->keycode] & 0xFF;
+    scan = keyc2scan[event->keycode];
 
-    TRACE_(key)("keycode %u converted to vkey 0x%X scan %02x\n",
-                event->keycode, vkey, bScan);
+    TRACE_(key)("keycode %u converted to vkey 0x%X scan %04x\n",
+                event->keycode, vkey, scan);
 
     pthread_mutex_unlock( &kbd_mutex );
 
@@ -1427,11 +1545,11 @@ BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *xev )
 
     dwFlags = 0;
     if ( event->type == KeyRelease ) dwFlags |= KEYEVENTF_KEYUP;
-    if ( vkey & 0x100 )              dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    if ( scan & 0x100 )             dwFlags |= KEYEVENTF_EXTENDEDKEY;
 
     update_lock_state( hwnd, vkey, event->state, event_time );
 
-    X11DRV_send_keyboard_input( hwnd, vkey & 0xff, bScan, dwFlags, event_time );
+    X11DRV_send_keyboard_input( hwnd, vkey & 0xff, scan & 0xff, dwFlags, event_time );
     return TRUE;
 }
 
@@ -1472,11 +1590,11 @@ static char keysym_to_char( KeySym keysym )
  *  whichever matches most closely.
  * kbd_section must be held.
  */
-static void
+static int
 X11DRV_KEYBOARD_DetectLayout( Display *display )
 {
   unsigned current, match, mismatch, seq, i, syms;
-  int score, keyc, key, pkey, ok;
+  int score, keyc, key, pkey, ok, kbd_layout = 0;
   KeySym keysym = 0;
   const char (*lkey)[MAIN_LEN][4];
   unsigned max_seq = 0;
@@ -1571,6 +1689,7 @@ X11DRV_KEYBOARD_DetectLayout( Display *display )
         main_key_tab[kbd_layout].comment);
 
   TRACE("detected layout is \"%s\"\n", main_key_tab[kbd_layout].comment);
+  return kbd_layout;
 }
 
 
@@ -1606,7 +1725,7 @@ void X11DRV_InitKeyboard( Display *display )
         { 0x41, 0x5a }, /* VK_A - VK_Z */
         { 0, 0 }
     };
-    int vkey_range;
+    int vkey_range, kbd_layout;
 
     pthread_mutex_lock( &kbd_mutex );
     XDisplayKeycodes(display, &min_keycode, &max_keycode);
@@ -1638,8 +1757,9 @@ void X11DRV_InitKeyboard( Display *display )
     }
     XFreeModifiermap(mmp);
 
-    /* Detect the keyboard layout */
-    X11DRV_KEYBOARD_DetectLayout( display );
+    /* use the configured layout from registry or auto detect it */
+    kbd_layout = keyboard_layout;
+    if (kbd_layout == -1) kbd_layout = X11DRV_KEYBOARD_DetectLayout( display );
     lkey = main_key_tab[kbd_layout].key;
     syms = (keysyms_per_keycode > 4) ? 4 : keysyms_per_keycode;
 
@@ -1705,7 +1825,7 @@ void X11DRV_InitKeyboard( Display *display )
         }
         TRACE("keycode %u => vkey %04X\n", e2.keycode, vkey);
         keyc2vkey[e2.keycode] = vkey;
-        keyc2scan[e2.keycode] = scan;
+        if (keyboard_scancode_detect) keyc2scan[e2.keycode] = scan;
         if ((vkey & 0xff) && vkey_used[(vkey & 0xff)])
             WARN("vkey %04X is being used by more than one keycode\n", vkey);
         vkey_used[(vkey & 0xff)] = 1;
@@ -1816,7 +1936,7 @@ void X11DRV_InitKeyboard( Display *display )
 #undef VKEY_IF_NOT_USED
 
     /* If some keys still lack scancodes, assign some arbitrary ones to them now */
-    for (scan = 0x60, keyc = min_keycode; keyc <= max_keycode; keyc++)
+    for (scan = 0x60, keyc = min_keycode; keyboard_scancode_detect && keyc <= max_keycode; keyc++)
       if (keyc2vkey[keyc]&&!keyc2scan[keyc]) {
 	const char *ksname;
 	keysym = XkbKeycodeToKeysym( display, keyc, 0, 0 );
@@ -1828,6 +1948,39 @@ void X11DRV_InitKeyboard( Display *display )
 	TRACE_(key)("assigning scancode %02x to unidentified keycode %u (%s)\n",scan,keyc,ksname);
 	keyc2scan[keyc]=scan++;
       }
+
+    /* Windows' US-International layout uses ' and " for its acute and diaeresis
+     * dead keys and combines the acute accent with c into ç. us(intl) is detected
+     * as a United States layout, like layouts that have no table here, so it is
+     * told apart by the dead acute on its ' key. The Latin American layout shares
+     * its LCID with the Spanish one, so it is told apart by its keys. */
+    dead_keys_ascii = FALSE;
+    switch (main_key_tab[kbd_layout].lcid)
+    {
+    case 0x0409: /* United States */
+        for (keyc = min_keycode; keyc <= max_keycode; keyc++)
+        {
+            if ((keyc2vkey[keyc] & 0xff) != VK_OEM_7) continue;
+            dead_keys_ascii = XkbKeycodeToKeysym( display, keyc, 0, 0 ) == XK_dead_acute;
+            break;
+        }
+        layout_dead_keys = dead_keys_ascii ? DEAD_KEYS_CEDILLA : DEAD_KEYS_DEFAULT;
+        break;
+    case 0x0405: /* Czech */
+    case 0x040e: /* Hungarian */
+    case 0x0415: /* Polish */
+    case 0x041a: /* Croatian */
+    case 0x041b: /* Slovak */
+    case 0x0424: /* Slovenian */
+        layout_dead_keys = DEAD_KEYS_CENTRAL_EUROPE;
+        break;
+    case 0x0809: /* United Kingdom */
+        layout_dead_keys = DEAD_KEYS_UK;
+        break;
+    default:
+        layout_dead_keys = lkey == &main_key_LA ? DEAD_KEYS_CEDILLA : DEAD_KEYS_DEFAULT;
+        break;
+    }
 
     pthread_mutex_unlock( &kbd_mutex );
 }
@@ -1967,6 +2120,163 @@ SHORT X11DRV_VkKeyScanEx( WCHAR wChar, HKL hkl )
     return ret;
 }
 
+/* Dead keys combined the way Windows does, with windows_dead_keys. The tables
+ * are those of Microsoft's keyboard layouts (learn.microsoft.com/globalization/
+ * keyboards): the first five rows have the letters that all Western European
+ * layouts combine, and the other accents merge the Central European layouts.
+ * dead_key_extras adds the letters that only some layouts combine. A dead key
+ * followed by a space gives its dead character. */
+static const struct dead_key
+{
+    KeySym keysym;
+    WCHAR dead_char;       /* spacing character for the accent */
+    const WCHAR *bases;    /* the letters it combines with */
+    const WCHAR *composed; /* the combined letters, in the same order */
+} dead_keys[] =
+{
+    /* à À è È ì Ì ò Ò ù Ù */
+    { XK_dead_grave, '`', u"aAeEiIoOuU",
+      u"\x00e0\x00c0\x00e8\x00c8\x00ec\x00cc\x00f2\x00d2\x00f9\x00d9" },
+    /* á Á é É í Í ó Ó ú Ú ý Ý */
+    { XK_dead_acute, 0x00b4, u"aAeEiIoOuUyY",
+      u"\x00e1\x00c1\x00e9\x00c9\x00ed\x00cd\x00f3\x00d3\x00fa\x00da\x00fd\x00dd" },
+    /* â Â ê Ê î Î ô Ô û Û */
+    { XK_dead_circumflex, '^', u"aAeEiIoOuU",
+      u"\x00e2\x00c2\x00ea\x00ca\x00ee\x00ce\x00f4\x00d4\x00fb\x00db" },
+    /* ã Ã ñ Ñ õ Õ */
+    { XK_dead_tilde, '~', u"aAnNoO",
+      u"\x00e3\x00c3\x00f1\x00d1\x00f5\x00d5" },
+    /* ä Ä ë Ë ï Ï ö Ö ü Ü ÿ */
+    { XK_dead_diaeresis, 0x00a8, u"aAeEiIoOuUy",
+      u"\x00e4\x00c4\x00eb\x00cb\x00ef\x00cf\x00f6\x00d6\x00fc\x00dc\x00ff" },
+    /* ç Ç ģ Ģ ķ Ķ ļ Ļ ņ Ņ ŗ Ŗ ş Ş ţ Ţ */
+    { XK_dead_cedilla, 0x00b8, u"cCgGkKlLnNrRsStT",
+      u"\x00e7\x00c7\x0123\x0122\x0137\x0136\x013c\x013b\x0146\x0145\x0157\x0156\x015f\x015e\x0163\x0162" },
+    /* å Å ů Ů */
+    { XK_dead_abovering, 0x00b0, u"aAuU",
+      u"\x00e5\x00c5\x016f\x016e" },
+    /* č Č ď Ď ě Ě ľ Ľ ň Ň ř Ř š Š ť Ť ž Ž */
+    { XK_dead_caron, 0x02c7, u"cCdDeElLnNrRsStTzZ",
+      u"\x010d\x010c\x010f\x010e\x011b\x011a\x013e\x013d\x0148\x0147\x0159\x0158\x0161\x0160\x0165\x0164\x017e\x017d" },
+    /* ă Ă ğ Ğ */
+    { XK_dead_breve, 0x02d8, u"aAgG",
+      u"\x0103\x0102\x011f\x011e" },
+    /* ė Ė ı İ ż Ż */
+    { XK_dead_abovedot, 0x02d9, u"eEiIzZ",
+      u"\x0117\x0116\x0131\x0130\x017c\x017b" },
+    /* ą Ą ę Ę į Į ų Ų */
+    { XK_dead_ogonek, 0x02db, u"aAeEiIuU",
+      u"\x0105\x0104\x0119\x0118\x012f\x012e\x0173\x0172" },
+    /* ő Ő ű Ű */
+    { XK_dead_doubleacute, 0x02dd, u"oOuU",
+      u"\x0151\x0150\x0171\x0170" },
+};
+
+/* Letters that only some layouts combine, for layout_dead_keys */
+static const struct dead_key_extra
+{
+    enum dead_key_layout layout;
+    KeySym keysym;
+    const WCHAR *bases;
+    const WCHAR *composed;
+} dead_key_extras[] =
+{
+    /* ç Ç */
+    { DEAD_KEYS_CEDILLA, XK_dead_acute, u"cC", u"\x00e7\x00c7" },
+    /* ć Ć ĺ Ĺ ń Ń ŕ Ŕ ś Ś ź Ź */
+    { DEAD_KEYS_CENTRAL_EUROPE, XK_dead_acute, u"cClLnNrRsSzZ",
+      u"\x0107\x0106\x013a\x0139\x0144\x0143\x0155\x0154\x015b\x015a\x017a\x0179" },
+    /* Ÿ */
+    { DEAD_KEYS_CENTRAL_EUROPE, XK_dead_diaeresis, u"Y", u"\x0178" },
+    /* ẁ Ẁ ỳ Ỳ */
+    { DEAD_KEYS_UK, XK_dead_grave, u"wWyY", u"\x1e81\x1e80\x1ef3\x1ef2" },
+    /* ẃ Ẃ */
+    { DEAD_KEYS_UK, XK_dead_acute, u"wW", u"\x1e83\x1e82" },
+    /* ŵ Ŵ ŷ Ŷ */
+    { DEAD_KEYS_UK, XK_dead_circumflex, u"wWyY", u"\x0175\x0174\x0177\x0176" },
+    /* ẅ Ẅ Ÿ */
+    { DEAD_KEYS_UK, XK_dead_diaeresis, u"wWY", u"\x1e85\x1e84\x0178" },
+};
+
+static const struct dead_key *find_dead_key( KeySym keysym )
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(dead_keys); i++)
+        if (dead_keys[i].keysym == keysym) return &dead_keys[i];
+    return NULL;
+}
+
+static WCHAR dead_key_char( const struct dead_key *dead )
+{
+    if (dead_keys_ascii && dead->keysym == XK_dead_acute) return '\'';
+    if (dead_keys_ascii && dead->keysym == XK_dead_diaeresis) return '"';
+    return dead->dead_char;
+}
+
+static WCHAR combine_dead_key( const struct dead_key *dead, WCHAR ch )
+{
+    const WCHAR *base;
+    unsigned int i;
+
+    if (ch == ' ') return dead_key_char( dead );
+    if (!ch) return 0;
+    for (i = 0; i < ARRAY_SIZE(dead_key_extras); i++)
+    {
+        const struct dead_key_extra *extra = &dead_key_extras[i];
+
+        if (extra->layout == layout_dead_keys && extra->keysym == dead->keysym &&
+            (base = wcschr( extra->bases, ch )))
+            return extra->composed[base - extra->bases];
+    }
+    if ((base = wcschr( dead->bases, ch ))) return dead->composed[base - dead->bases];
+    return 0;
+}
+
+/* Applies the pending dead key to the ret characters in buffer that the key
+ * gives on its own, or makes the key the pending one if it is a dead key.
+ * Returns the ToUnicodeEx result. kbd_mutex must be held. */
+static INT translate_dead_key( KeySym keysym, UINT state, WCHAR *buffer, int size, INT ret, UINT flags )
+{
+    struct x11drv_thread_data *data = x11drv_thread_data();
+    const struct dead_key *dead = find_dead_key( keysym ), *pending = find_dead_key( data->dead_key );
+    BOOL keep_state = flags & 0x4; /* "keyboard state is not changed" */
+    WCHAR ch;
+
+    if (size < 1 || (!dead && (!pending || ret <= 0))) return ret;
+    TRACE_(key)( "keysym %#lx, pending dead key %#lx\n", keysym, data->dead_key );
+
+    if (dead)
+    {
+        /* like in Windows layouts, Ctrl + dead key gives nothing */
+        if (state & ControlMask) return 0;
+        if (!pending)
+        {
+            buffer[0] = dead_key_char( dead );
+            if (!keep_state) data->dead_key = keysym;
+            return -1;
+        }
+        /* two dead keys don't combine: both characters */
+        if (!keep_state) data->dead_key = 0;
+        buffer[0] = dead_key_char( pending );
+        if (size < 2) return 1;
+        buffer[1] = dead_key_char( dead );
+        return 2;
+    }
+
+    if (!keep_state) data->dead_key = 0;
+    if (ret == 1 && (ch = combine_dead_key( pending, buffer[0] )))
+    {
+        buffer[0] = ch;
+        return 1;
+    }
+    /* they don't combine: the dead character, then the key's own characters */
+    if (ret > size - 1) ret = size - 1;
+    memmove( buffer + 1, buffer, ret * sizeof(WCHAR) );
+    buffer[0] = dead_key_char( pending );
+    return ret + 1;
+}
+
 /***********************************************************************
  *		MapVirtualKeyEx (X11DRV.@)
  */
@@ -2046,6 +2356,7 @@ UINT X11DRV_MapVirtualKeyEx( UINT wCode, UINT wMapType, HKL hkl )
              * - hence we use the lock mask to ensure this happens.
              */
             /* let's do vkey -> keycode -> (XLookupString) ansi char */
+            const struct dead_key *dead;
             XKeyEvent e;
             KeySym keysym;
             int len;
@@ -2091,7 +2402,10 @@ UINT X11DRV_MapVirtualKeyEx( UINT wCode, UINT wMapType, HKL hkl )
             TRACE("Found keycode %u\n",e.keycode);
 
             len = XLookupString(&e, s, sizeof(s), &keysym, NULL);
-            if (len)
+            /* dead keys have the top bit set */
+            if (windows_dead_keys && (dead = find_dead_key( keysym )))
+                ret = 0x80000000 | dead_key_char( dead );
+            else if (len)
             {
                 WCHAR wch;
                 if (ntdll_umbstowcs( s, len, &wch, 1 )) ret = RtlUpcaseUnicodeChar( wch );
@@ -2607,6 +2921,8 @@ INT X11DRV_ToUnicodeEx( UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
     }
 
 found:
+    if (windows_dead_keys) ret = translate_dead_key( keysym, e.state, bufW, bufW_size, ret, flags );
+
     if (buf != lpChar)
         free( lpChar );
 

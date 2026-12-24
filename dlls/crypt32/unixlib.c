@@ -504,7 +504,7 @@ static BOOL base64_to_cert( const char *str )
 }
 
 /* Reads the file fd, and imports any certificates in it into store. */
-static void import_certs_from_file( int fd )
+static void import_certs_from_file( int fd )  /* closes fd */
 {
     FILE *fp = fdopen(fd, "r");
     char line[1024];
@@ -512,7 +512,11 @@ static void import_certs_from_file( int fd )
     struct DynamicBuffer saved_cert = { 0, 0, NULL };
     int num_certs = 0;
 
-    if (!fp) return;
+    if (!fp)
+    {
+        close(fd);
+        return;
+    }
     TRACE("\n");
     while (fgets(line, sizeof(line), fp))
     {
@@ -602,7 +606,11 @@ static void import_certs_from_path(LPCSTR path, BOOL allow_dir)
         if (fstat(fd, &st) == 0)
         {
             if (S_ISREG(st.st_mode))
+            {
+                /* fd is closed already, another thread may have the same number by now */
                 import_certs_from_file(fd);
+                return;
+            }
             else if (S_ISDIR(st.st_mode))
             {
                 if (allow_dir)
